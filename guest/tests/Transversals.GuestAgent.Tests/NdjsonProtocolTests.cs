@@ -222,6 +222,28 @@ public sealed class NdjsonProtocolTests
     }
 
     [Theory]
+    [InlineData("""{"type":"snapshot","scope":{"windowHandle":"262658"}}""")]
+    [InlineData("""{"type":"snapshot","scope":{"windowHandle":1.5}}""")]
+    [InlineData("""{"type":"find","locator":{"automationId":"stop"},"scope":{"windowHandle":"262658"}}""")]
+    public async Task Badly_typed_scope_window_handle_returns_invalid_request(string command)
+    {
+        (object handler, BackendProxy backend) = CreateHandler();
+
+        string response = (string)(await SemanticContract.CallAsync(
+            handler,
+            "HandleLineAsync",
+            $$"""{"id":"bad-window-handle","commands":[{{command}}]}""",
+            CancellationToken.None))!;
+
+        using JsonDocument parsed = JsonDocument.Parse(response);
+        JsonElement root = parsed.RootElement;
+        Assert.Equal("error", root.GetProperty("status").GetString());
+        Assert.Equal("INVALID_REQUEST", root.GetProperty("error").GetProperty("code").GetString());
+        Assert.Equal(0, root.GetProperty("error").GetProperty("commandIndex").GetInt32());
+        Assert.Empty(backend.Actions);
+    }
+
+    [Theory]
     [InlineData("""{"type":"snapshot","scope":{"windowHandel":262658}}""")]
     [InlineData("""{"type":"find","locator":{"automationId":"stop"},"scope":{"processId":4120,"unexpected":true}}""")]
     public async Task Unknown_scope_key_returns_invalid_request(string command)

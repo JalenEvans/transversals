@@ -29,9 +29,8 @@ public sealed class ContainerSelectionResolverTests
     }
 
     [Fact]
-    public void Ambiguous_selection_preserves_candidate_process_and_window_handle()
+    public void Ambiguous_selection_returns_candidate_summaries_unchanged()
     {
-        // Built from the public JSON shape so the arity of the positional record does not matter here.
         JsonSerializerOptions json = new(JsonSerializerDefaults.Web)
         {
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
