@@ -825,9 +825,11 @@ const WINDOW_INPUT_DESCRIPTION =
   '"click" without x/y sends BM_CLICK (left single click, for buttons), with x/y posts button messages at client-area pixel coordinates (see capture_window for mapping). ' +
   "Success means the messages were delivered, not that the app acted on them; verify with ui_find or capture_window. " +
   "settext likewise reports delivery only: a control may reject or truncate text over its own length limit. " +
-  "Use settext for bulk text: type posts one message per character and can overflow the window's message queue. " +
+  "type inserts at the control's caret/selection: after settext a standard edit's caret is at the start and some controls (e.g. Delphi comboboxes) keep the text selected, " +
+  "so typed text may prepend or replace. To set a whole value, use settext with the full text; it is also the right choice for bulk text, since type posts one message per character and slows down on busy targets. " +
   "Windows that are not Unicode (ANSI) may show '?' for characters outside their code page. " +
-  "Posted key chords do not change the keyboard modifier state, so shortcuts like ctrl+s may not work: prefer ui_interact invoke on the menu item. " +
+  'keys does not apply modifiers: ctrl/shift chords deliver the plain key (ctrl+a types "a", shift+a types "a"), and alt chords may trigger menu access keys instead. Do not use keys for shortcuts; use ui_interact invoke on the menu item or button. ' +
+  "Use keys for navigation keys (enter, tab, arrows, end). " +
   'For UI Automation-capable fields, prefer ui_interact with action {"type":"value","value":...}. ' +
   "Elevated (administrator) target windows reject the messages.";
 

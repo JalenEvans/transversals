@@ -22,6 +22,14 @@ public sealed class WindowsWindowCapture : IWindowCapture
         IntPtr hwnd = new(handle);
         if (handle == 0 || !NativeMethods.IsWindow(hwnd)) return null;
 
+        IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
+        if (root == IntPtr.Zero) root = hwnd;
+        // Checked first: a minimized root has an off-screen stub rect that would otherwise fail the crop checks
+        // with a misleading message.
+        if (NativeMethods.IsIconic(root))
+            throw new SemanticCapabilityException(
+                $"Window {handle} is minimized; restore it first (ui_interact restore, which may change the foreground window) or use take_screenshot.");
+
         if (!NativeMethods.GetClientRect(hwnd, out NativeMethods.RECT client))
             throw new Win32Exception(Marshal.GetLastWin32Error(), $"GetClientRect failed for window {handle}.");
         int clientWidth = client.Right - client.Left;
@@ -30,8 +38,6 @@ public sealed class WindowsWindowCapture : IWindowCapture
             throw new SemanticCapabilityException(
                 $"Window {handle} has an empty client area ({clientWidth}x{clientHeight}); it may be minimized or hidden.");
 
-        IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
-        if (root == IntPtr.Zero) root = hwnd;
         if (!NativeMethods.GetWindowRect(root, out NativeMethods.RECT windowRect))
             throw new Win32Exception(Marshal.GetLastWin32Error(), $"GetWindowRect failed for window {root.ToInt64()}.");
         // Both corners of the client area in screen space, so the crop and the root window rect share one

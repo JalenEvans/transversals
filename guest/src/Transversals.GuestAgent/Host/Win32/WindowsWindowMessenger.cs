@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using static Transversals.GuestAgent.Host.Win32.NativeMethods;
 
@@ -12,6 +13,16 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
 {
     private const uint SendTimeoutMs = 5_000;
     private const int MaxChildDepth = 64;
+    private static readonly TimeSpan QueueBackoffStart = TimeSpan.FromMilliseconds(10);
+    private static readonly TimeSpan QueueBackoffCap = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan QueueStallLimit = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Overall budget for one TypeText call. The host (src/semantic-agent-client.ts) gives a window_input request
+    /// BASE_REQUEST_TIMEOUT_MS = 30 s; stopping at 25 s leaves 5 s for the relay, the Exists check, and the
+    /// response, so the caller gets this error instead of a host timeout while typing carries on unseen.
+    /// </summary>
+    private static readonly TimeSpan TypeTextDeadline = TimeSpan.FromSeconds(25);
 
     public bool Exists(long handle) => handle != 0 && IsWindow(new IntPtr(handle));
 
@@ -29,22 +40,63 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
     {
         ArgumentNullException.ThrowIfNull(text);
         IntPtr hwnd = new(handle);
+        IntPtr root = GetAncestor(hwnd, GA_ROOT);
+        if (root == IntPtr.Zero) root = hwnd;
+        // Time of the last successful post; a full queue is only fatal once it has stalled for QueueStallLimit.
+        long started = Stopwatch.GetTimestamp();
+        long lastProgress = started;
+        TimeSpan backoff = QueueBackoffStart;
         for (int index = 0; index < text.Length; index++)
         {
+            if (Stopwatch.GetElapsedTime(started) >= TypeTextDeadline) throw TypeTextTooSlow(handle, index, text);
             char character = text[index];
             if (character == '\r' && index + 1 < text.Length && text[index + 1] == '\n') continue;
             // '\n' and a lone '\r' are Enter; '\t' and every other UTF-16 code unit (surrogate halves included) go as-is.
             char posted = character == '\n' ? '\r' : character;
 
-            int error = TryPost(hwnd, WM_CHAR, posted, 1);
-            if (error == 0) continue;
-            if (error == ERROR_NOT_ENOUGH_QUOTA)
-                throw new InvalidOperationException(
-                    $"Window {handle}'s message queue is full: typing stopped at input index {index} of {text.Length} " +
-                    "(characters before that index were posted). " +
-                    "Use action settext for bulk text.");
-            throw PostFailure(error, WM_CHAR, handle);
+            while (true)
+            {
+                int error = TryPost(hwnd, WM_CHAR, posted, 1);
+                if (error == 0)
+                {
+                    lastProgress = Stopwatch.GetTimestamp();
+                    backoff = QueueBackoffStart;
+                    break;
+                }
+                if (error != ERROR_NOT_ENOUGH_QUOTA) throw PostFailure(error, WM_CHAR, handle);
+
+                // The target's queue is full (a slow consumer): wait for it to drain and retry the same character.
+                if (IsHungAppWindow(root))
+                    throw QueueStalled(handle, index, text, "the window is not responding");
+                if (Stopwatch.GetElapsedTime(lastProgress) >= QueueStallLimit)
+                    throw QueueStalled(
+                        handle, index, text, $"its message queue stayed full for {QueueStallLimit.TotalSeconds:0} s");
+                TimeSpan remaining = TypeTextDeadline - Stopwatch.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero) throw TypeTextTooSlow(handle, index, text);
+                Thread.Sleep(backoff < remaining ? backoff : remaining);
+                backoff = TimeSpan.FromTicks(Math.Min(backoff.Ticks * 2, QueueBackoffCap.Ticks));
+            }
         }
+    }
+
+    private static TimeoutException TypeTextTooSlow(long handle, int index, string text) =>
+        new(
+            $"Window {handle} is processing input too slowly: typing stopped after {TypeTextDeadline.TotalSeconds:0} s " +
+            $"at input index {index} of {text.Length} {PostedSuffix(index, text)}");
+
+    private static InvalidOperationException QueueStalled(long handle, int index, string text, string reason) =>
+        new(
+            $"Window {handle} stopped accepting typed text ({reason}): typing stopped at input index {index} of {text.Length} " +
+            PostedSuffix(index, text));
+
+    /// <summary>The shared tail of a TypeText stop message, flagging a stop between the halves of a surrogate pair.</summary>
+    private static string PostedSuffix(int index, string text)
+    {
+        bool splitsPair = index > 0 && index < text.Length &&
+            char.IsHighSurrogate(text[index - 1]) && char.IsLowSurrogate(text[index]);
+        return "(characters before that index were posted" +
+            (splitsPair ? "; this may leave a partial character" : string.Empty) +
+            "). Use action settext for bulk text.";
     }
 
     public void SendChord(long handle, IReadOnlyList<string> keys)
