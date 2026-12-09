@@ -43,6 +43,8 @@ const POWERSHELL_MAX_LENGTH = 8_192;
 const EXEC_TIMEOUT_MS = 30_000;
 const INPUT_TEXT_MAX_LENGTH = 16_384;
 const INPUT_KEYS_MAX_LENGTH = 64;
+const CAPTURE_MIN_LONG_EDGE = 320;
+const CAPTURE_MAX_LONG_EDGE = 3_840;
 /** The only snapshot transversals owns and will ever switch to. */
 export const OWNED_SNAPSHOT_NAME = "transversals-baseline";
 const RESTORE_READINESS_INTERVAL_MS = 2_000;
@@ -110,6 +112,21 @@ export type GuestInput =
       double?: boolean;
     };
 
+/** Focus-free, message-based input to one window or control (guest `window_input`). */
+export type WindowInput =
+  | { action: "settext"; text: string }
+  | { action: "type"; text: string }
+  | { action: "keys"; keys: string }
+  | {
+      action: "click";
+      x?: number;
+      y?: number;
+      button?: "left" | "right";
+      double?: boolean;
+    };
+
+export type CaptureWindowOptions = { maxLongEdge?: number };
+
 type Operator = {
   getStatus: (vmId: string) => Promise<unknown>;
   start: (vmId: string) => Promise<unknown>;
@@ -118,6 +135,8 @@ type Operator = {
   sendInput: (vmId: string, input: GuestInput) => Promise<unknown>;
   listWindows: (vmId: string) => Promise<unknown>;
   focusWindow: (vmId: string, handle: number) => Promise<unknown>;
+  captureWindow: (vmId: string, handle: number, options?: CaptureWindowOptions) => Promise<unknown>;
+  windowInput: (vmId: string, handle: number, input: WindowInput) => Promise<unknown>;
   uiSnapshot: (vmId: string, scope?: SemanticScope) => Promise<unknown>;
   uiFind: (
     vmId: string,
@@ -666,6 +685,117 @@ const sendInputSchema = z.discriminatedUnion("action", [
     .strict(),
 ]);
 
+const windowHandleDescription =
+  "Required. Positive integer HWND: a top-level handle from list_windows, or a WindowHandle from a ui_find/ui_snapshot element (child controls work too).";
+
+// Advertised loosely like send_input; captureWindowSchema enforces every rule.
+const captureWindowToolSchema = z.looseObject({
+  vmId: vmIdSchema,
+  handle: z.unknown().optional().describe(windowHandleDescription),
+  maxLongEdge: z
+    .unknown()
+    .optional()
+    .describe(
+      `Optional. Integer ${CAPTURE_MIN_LONG_EDGE}-${CAPTURE_MAX_LONG_EDGE}: longest image edge in pixels (default 1568; the agent halves it if the result is too large).`,
+    ),
+});
+
+const captureWindowSchema = z
+  .object({
+    vmId: vmIdSchema,
+    handle: windowHandleSchema,
+    maxLongEdge: z.number().int().min(CAPTURE_MIN_LONG_EDGE).max(CAPTURE_MAX_LONG_EDGE).optional(),
+  })
+  .strict();
+
+const windowInputToolSchema = z.looseObject({
+  vmId: vmIdSchema,
+  handle: z.unknown().optional().describe(windowHandleDescription),
+  action: z
+    .unknown()
+    .optional()
+    .describe('Required. "settext" (replace the control text), "type" (post characters), "keys" (post a key chord), or "click".'),
+  text: z
+    .unknown()
+    .optional()
+    .describe("action=settext: new text, 0-16384 chars (empty clears). action=type: text to post, 1-16384 chars."),
+  keys: z
+    .unknown()
+    .optional()
+    .describe("action=keys: key chord such as enter or ctrl+shift+s, 1-64 chars."),
+  x: z
+    .unknown()
+    .optional()
+    .describe("action=click: integer >= 0, client-area pixel x of the window. Give x and y together or neither."),
+  y: z.unknown().optional().describe("action=click: integer >= 0, client-area pixel y of the window."),
+  button: z
+    .unknown()
+    .optional()
+    .describe('action=click: "left" (default) or "right"; "right" needs x/y.'),
+  double: z.unknown().optional().describe("action=click: true for a double-click; needs x/y."),
+});
+
+const clientCoordinateSchema = z.number().int().nonnegative();
+
+const windowInputSchema = z.discriminatedUnion("action", [
+  z
+    .object({
+      vmId: vmIdSchema,
+      handle: windowHandleSchema,
+      action: z.literal("settext"),
+      text: z.string().max(INPUT_TEXT_MAX_LENGTH),
+    })
+    .strict(),
+  z
+    .object({ vmId: vmIdSchema, handle: windowHandleSchema, action: z.literal("type"), text: inputTextSchema })
+    .strict(),
+  z
+    .object({ vmId: vmIdSchema, handle: windowHandleSchema, action: z.literal("keys"), keys: inputKeysSchema })
+    .strict(),
+  z
+    .object({
+      vmId: vmIdSchema,
+      handle: windowHandleSchema,
+      action: z.literal("click"),
+      x: clientCoordinateSchema.optional(),
+      y: clientCoordinateSchema.optional(),
+      button: inputButtonSchema.optional(),
+      double: z.boolean().optional(),
+    })
+    .strict()
+    .superRefine((click, ctx) => {
+      if ((click.x === undefined) !== (click.y === undefined)) {
+        ctx.addIssue({ code: "custom", path: [click.x === undefined ? "x" : "y"], message: "x and y must be given together or not at all" });
+        return;
+      }
+      if (click.x === undefined) {
+        // Without coordinates the guest sends BM_CLICK, which is a left single click only.
+        if (click.button === "right")
+          ctx.addIssue({ code: "custom", path: ["button"], message: 'button "right" requires x and y' });
+        if (click.double === true)
+          ctx.addIssue({ code: "custom", path: ["double"], message: "double requires x and y" });
+      }
+    }),
+]);
+
+const CAPTURE_WINDOW_DESCRIPTION =
+  "Capture one guest window's client area (top-level or child HWND) as a PNG, even when it is covered or in the background. " +
+  "Does not change focus, the foreground window, or the cursor. " +
+  "Returns the image plus {imageWidth, imageHeight, client:{width, height}}; image pixels map to window_input click client coordinates as " +
+  "x = px * client.width / imageWidth and y = py * client.height / imageHeight, rounded to integers. " +
+  "GPU/DirectX-rendered content may come back black; fall back to take_screenshot (after focus_window) for those windows. " +
+  "Fails if the window is minimized or has no client area.";
+
+const WINDOW_INPUT_DESCRIPTION =
+  "Send message-based input to one guest window or control by HWND (from list_windows, or a WindowHandle from a ui_find/ui_snapshot element). " +
+  "Never moves focus, the foreground window, or the mouse cursor, so the user's session is undisturbed. " +
+  'Actions: "settext" replaces the control\'s text (WM_SETTEXT); "type" posts characters; "keys" posts a key chord; ' +
+  '"click" without x/y sends BM_CLICK (left single click, for buttons), with x/y posts button messages at client-area pixel coordinates (see capture_window for mapping). ' +
+  "Success means the messages were delivered, not that the app acted on them; verify with ui_find or capture_window. " +
+  "Posted key chords do not change the keyboard modifier state, so shortcuts like ctrl+s may not work: prefer ui_interact invoke on the menu item. " +
+  'For UI Automation-capable fields, prefer ui_interact with action {"type":"value","value":...}. ' +
+  "Elevated (administrator) target windows reject the messages.";
+
 export function createServer(operator: Operator): McpServer {
   const server = new McpServer({ name: "transversals-mcp", version: SERVER_VERSION });
 
@@ -764,6 +894,23 @@ export function createServer(operator: Operator): McpServer {
     }),
     ({ vmId, handle }) => operator.focusWindow(vmId, handle),
     z.object({ vmId: vmIdSchema, handle: windowHandleSchema }).strict(),
+  );
+  register<{ vmId: string; handle: number; maxLongEdge?: number }>(
+    "capture_window",
+    CAPTURE_WINDOW_DESCRIPTION,
+    captureWindowToolSchema,
+    ({ vmId, handle, maxLongEdge }) =>
+      maxLongEdge === undefined
+        ? operator.captureWindow(vmId, handle)
+        : operator.captureWindow(vmId, handle, { maxLongEdge }),
+    captureWindowSchema,
+  );
+  register<{ vmId: string; handle: number } & WindowInput>(
+    "window_input",
+    WINDOW_INPUT_DESCRIPTION,
+    windowInputToolSchema,
+    ({ vmId, handle, ...input }) => operator.windowInput(vmId, handle, input as WindowInput),
+    windowInputSchema,
   );
   register<{ vmId: string; scope?: SemanticScope }>(
     "ui_snapshot",
@@ -971,6 +1118,33 @@ function parseScreenshotResult(value: unknown): CallToolResult {
   return { content };
 }
 
+/** The window image plus the metadata clients need to map image pixels to window_input client coordinates. */
+function parseCaptureWindowResult(value: unknown): CallToolResult {
+  if (
+    !isRecord(value) ||
+    typeof value.data !== "string" ||
+    value.data.length === 0 ||
+    !Number.isInteger(value.width) ||
+    !Number.isInteger(value.height) ||
+    !isRecord(value.client) ||
+    !Number.isInteger(value.client.width) ||
+    !Number.isInteger(value.client.height)
+  ) {
+    throw malformedAgentResult("capture_window");
+  }
+  const metadata = {
+    imageWidth: value.width as number,
+    imageHeight: value.height as number,
+    client: { width: value.client.width as number, height: value.client.height as number },
+  };
+  return {
+    content: [
+      { type: "image", mimeType: "image/png", data: value.data },
+      { type: "text", text: JSON.stringify(metadata) },
+    ],
+  };
+}
+
 export function createEnvironmentOperator(
   env: NodeJS.ProcessEnv,
   deps: EnvironmentOperatorDeps = {},
@@ -1074,6 +1248,22 @@ export function createEnvironmentOperator(
       audited("focus_window", redact, async () => {
         assertConfiguredVm(candidate);
         return agent({ type: "windows", action: "focus", handle });
+      }),
+    captureWindow: (candidate, handle, options) =>
+      audited("capture_window", redact, async () => {
+        assertConfiguredVm(candidate);
+        return parseCaptureWindowResult(
+          await agent({
+            type: "capture_window",
+            handle,
+            ...(options?.maxLongEdge === undefined ? {} : { maxLongEdge: options.maxLongEdge }),
+          }),
+        );
+      }),
+    windowInput: (candidate, handle, input) =>
+      audited("window_input", redact, async () => {
+        assertConfiguredVm(candidate);
+        return agent({ type: "window_input", handle, ...input });
       }),
     uiSnapshot: (candidate, scope) =>
       audited("ui_snapshot", redact, async () => {

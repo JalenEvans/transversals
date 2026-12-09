@@ -100,7 +100,9 @@ describe("MCP server contract", () => {
 
       // A2-1: run_prototype_flow is retired; general input/window tools are exposed.
       // C4-1: vm_restore joins the surface (11 tools).
+      // C-002: capture_window and window_input join the surface (13 tools).
       expect(tools.map(({ name }) => name).sort()).toEqual([
+        "capture_window",
         "focus_window",
         "list_windows",
         "run_powershell",
@@ -112,6 +114,7 @@ describe("MCP server contract", () => {
         "vm_restore",
         "vm_start",
         "vm_status",
+        "window_input",
       ]);
 
       const result = await client.callTool({
