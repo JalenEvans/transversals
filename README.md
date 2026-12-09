@@ -63,8 +63,8 @@ All tools take the configured `vmId`.
 
 **Window capture and focus-free input.** `capture_window` image pixels map to `window_input` click coordinates (client-area pixels) with `x = px * client.width / imageWidth` (same for `y`). Limits:
 
-- `capture_window`: minimized or empty windows return `CAPABILITY_UNAVAILABLE`; GPU/DirectX content may capture black; right-to-left (mirrored) windows are unsupported, so use `take_screenshot`.
-- `window_input`: success means the message was delivered, not that the app acted on it. Clicks hit-test to the deepest enabled child. Posted key chords don't change modifier state, so `ctrl+s` may not work; prefer `ui_interact` `invoke`. Use `settext` for bulk text. Elevated windows reject messages (UIPI).
+- `capture_window`: minimized windows return `CAPABILITY_UNAVAILABLE` asking you to restore them first, and empty windows return the same code; GPU/DirectX content may capture black; right-to-left (mirrored) windows are unsupported, so use `take_screenshot`.
+- `window_input`: success means the message was delivered, not that the app acted on it. Clicks hit-test to the deepest enabled child. `type` inserts at the control's caret/selection, so after `settext` the text may prepend or replace; use `settext` with the full text to set a value (and for bulk text). Slow targets are paced, and typing stops with an error after 25 s. `keys` don't apply modifiers: ctrl/shift chords deliver the plain key (`ctrl+a` types "a"), and alt chords may trigger menu access keys. Use `ui_interact` `invoke` for shortcuts and `keys` for navigation. Elevated windows reject messages (UIPI).
 - `ui_interact`: `scroll` takes `value` of `up`, `down`, `left`, `right`, `pageup`, `pagedown`, `pageleft`, or `pageright`. The element must list the matching capability (`Scroll`, `ScrollIntoView`, or `Window` for `close`/`minimize`/`maximize`/`restore`). `minimize`, `maximize` and `restore` may change the foreground window.
 
 **Click coordinates.** `send_input` click `x`/`y` are virtual-screen pixels, not screenshot pixels. For a point `(px, py)` in a screenshot:
@@ -135,7 +135,7 @@ transversals config set agentExecutable '<guest path to Transversals.GuestAgent.
 3. Rerun `transversals setup`.
 4. Refresh the baseline snapshot: the existing `transversals-baseline` is left unchanged and still holds the **old agent**, so `vm_restore` would bring it back. Delete the snapshot (Parallels Snapshot Manager, or `prlctl snapshot-delete <vm> --id <snapshot-id>`) and rerun `setup`. Setup warns about this, and `transversals doctor` flags a stale agent.
 
-`capture_window`, `window_input`, and the new `ui_interact` actions need the updated guest agent. When building from source, run `npm run guest:publish` before `transversals setup`.
+`capture_window`, `window_input`, and the new `ui_interact` actions need the updated guest agent. When building from source, run `npm run guest:publish` before `transversals setup`. Non-ASCII text (e.g. accented characters, emoji) sent to the guest also arrives intact only with the updated agent.
 
 `transversals stream` needs the guest agent from the same version. Against an older agent, a stream trips the 10 s first-frame watchdog and prints a hint.
 
