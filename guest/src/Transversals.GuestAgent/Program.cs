@@ -23,7 +23,7 @@ internal static class Program
         // prlctl exec hands the agent real pipes for stdin/stdout/stderr, but as a console-subsystem
         // exe it still gets a visible console (Windows Terminal/OpenConsole) in the interactive session.
         // Detach before anything touches Console: FreeConsole leaves the inherited pipe std handles
-        // intact, and Console.In/Out resolve them lazily via GetStdHandle on first use.
+        // intact, and Console.OpenStandard*/Console.Error resolve them via GetStdHandle on first use.
         if (OperatingSystem.IsWindows() && NativeMethods.GetConsoleWindow() != IntPtr.Zero)
         {
             NativeMethods.FreeConsole();
@@ -82,15 +82,17 @@ internal static class Program
             new SemanticSession(new WindowsUiaBackend(), new SystemSemanticClock()),
             ports);
 
-        // On an idle timeout the runner abandons a Console.In.ReadLine still blocked on the pipe. The runner
-        // runs that read through Task.Run (Console.In's own ReadLineAsync would block this thread), so it sits
-        // on a background thread-pool thread and returning from Main still ends the process.
+        // Explicit UTF-8 over the raw standard streams: Console.In/Out would use the legacy console code page and
+        // mangle non-ASCII text. Neither wrapper is disposed (process-lifetime streams).
+        // On an idle timeout the runner abandons a stdin ReadLine still blocked on the pipe. The runner runs that
+        // synchronous read through Task.Run, so it sits on a background thread-pool thread and returning from
+        // Main still ends the process.
         // The session ends itself (stdin EOF or the idle timeout); after FreeConsole there are no console
         // control events to cancel it, so no shutdown token is needed.
         return await NdjsonSessionRunner.RunAsync(
             protocol.HandleLineAsync,
-            Console.In,
-            Console.Out,
+            AgentStdio.CreateReader(Console.OpenStandardInput()),
+            AgentStdio.CreateWriter(Console.OpenStandardOutput()),
             NdjsonSessionRunner.DefaultIdleTimeout,
             CancellationToken.None,
             error => Console.Error.WriteLine(error is TimeoutException ? error.Message : error.ToString()))
