@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Transversals.GuestAgent.Semantics;
 
 namespace Transversals.GuestAgent.Tests;
@@ -24,5 +26,33 @@ public sealed class ContainerSelectionResolverTests
         Assert.Equal(
             0,
             ContainerSelectionResolver.ResolveUnique([duplicates[0]], traversalComplete: true, "COM7"));
+    }
+
+    [Fact]
+    public void Ambiguous_selection_preserves_candidate_process_and_window_handle()
+    {
+        // Built from the public JSON shape so the arity of the positional record does not matter here.
+        JsonSerializerOptions json = new(JsonSerializerDefaults.Web)
+        {
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        };
+        List<SemanticCandidateSummary> duplicates = JsonSerializer.Deserialize<List<SemanticCandidateSummary>>(
+            """
+            [
+              {"role":"ListItem","name":"COM7","processId":4120,"windowHandle":262658},
+              {"role":"ListItem","name":"COM7","processId":4120,"windowHandle":262658}
+            ]
+            """,
+            json)!;
+
+        SemanticAmbiguousException error = Assert.Throws<SemanticAmbiguousException>(() =>
+            ContainerSelectionResolver.ResolveUnique(duplicates, traversalComplete: true, "COM7"));
+
+        using JsonDocument candidates = JsonDocument.Parse(JsonSerializer.Serialize(error.Candidates, json));
+        Assert.All(candidates.RootElement.EnumerateArray(), candidate =>
+        {
+            Assert.Equal(4120, candidate.GetProperty("processId").GetInt32());
+            Assert.Equal(262658, candidate.GetProperty("windowHandle").GetInt64());
+        });
     }
 }

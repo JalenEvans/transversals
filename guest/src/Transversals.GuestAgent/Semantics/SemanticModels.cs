@@ -124,7 +124,9 @@ public sealed record SemanticCandidateSummary(
     string Role,
     string? Name,
     string? Text,
-    string? AutomationId);
+    string? AutomationId,
+    int? ProcessId = null,
+    long? WindowHandle = null);
 
 internal static class SemanticLimits
 {
