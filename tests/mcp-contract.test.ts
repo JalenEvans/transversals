@@ -100,7 +100,9 @@ describe("MCP server contract", () => {
 
       // A2-1: run_prototype_flow is retired; general input/window tools are exposed.
       // C4-1: vm_restore joins the surface (11 tools).
+      // C-002: capture_window and window_input join the surface (13 tools).
       expect(tools.map(({ name }) => name).sort()).toEqual([
+        "capture_window",
         "focus_window",
         "list_windows",
         "run_powershell",
@@ -112,6 +114,7 @@ describe("MCP server contract", () => {
         "vm_restore",
         "vm_start",
         "vm_status",
+        "window_input",
       ]);
 
       const result = await client.callTool({
@@ -282,7 +285,22 @@ describe("R-6 server identity", () => {
 
 const UI_VM_ID = "2f1db728-4d9d-4bb7-8c0d-787ea901bd42";
 const COMMAND_TYPES = ["snapshot", "find", "interact", "assert", "wait"];
-const ACTION_TYPES = ["invoke", "focus", "toggle", "expand", "collapse", "value", "select"];
+const ACTION_TYPES = [
+  "invoke",
+  "focus",
+  "toggle",
+  "expand",
+  "collapse",
+  "value",
+  "select",
+  "scroll",
+  "scrollIntoView",
+  "close",
+  "minimize",
+  "maximize",
+  "restore",
+];
+const SCROLL_DIRECTIONS = ["up", "down", "left", "right", "pageup", "pagedown", "pageleft", "pageright"];
 
 async function withUiInteractServer(
   run: (client: Client, uiInteract: ReturnType<typeof vi.fn>) => Promise<void>,
@@ -461,6 +479,61 @@ describe("UI ui_interact command schema and errors", () => {
 
       expect(uiInteract).toHaveBeenCalledWith(UI_VM_ID, commands);
       expect(result).not.toMatchObject({ isError: true });
+    });
+  });
+
+  it("T17 the description lists the new action types, scroll directions and the Scroll/ScrollIntoView/Window capabilities", async () => {
+    await withUiInteractServer(async (client) => {
+      const { tools } = await client.listTools();
+      const tool = tools.find(({ name }) => name === "ui_interact");
+      const properties = tool?.inputSchema.properties as Record<string, Record<string, unknown>> | undefined;
+      const description = String(properties?.commands?.description ?? "");
+
+      expectWords(description, ["scroll", "scrollIntoView", "close", "minimize", "maximize", "restore"]);
+      expectWords(description, SCROLL_DIRECTIONS);
+      expectWords(description, ["Scroll", "ScrollIntoView", "Window"]);
+    });
+  });
+
+  it.each([
+    ...SCROLL_DIRECTIONS.map((value) => [`scroll ${value}`, { type: "scroll", value }] as const),
+    ["scrollIntoView", { type: "scrollIntoView" }] as const,
+    ["close", { type: "close" }] as const,
+    ["minimize", { type: "minimize" }] as const,
+    ["maximize", { type: "maximize" }] as const,
+    ["restore", { type: "restore" }] as const,
+  ])("T17 a valid %s action reaches the operator unchanged", async (_label, action) => {
+    await withUiInteractServer(async (client, uiInteract) => {
+      const commands = [{ type: "interact", ref: "$last", action }];
+
+      const result = await callUiInteract(client, { commands });
+
+      expect(result).not.toMatchObject({ isError: true });
+      expect(uiInteract).toHaveBeenCalledWith(UI_VM_ID, commands);
+    });
+  });
+
+  it.each([
+    ["scroll without a value", { type: "scroll" }],
+    ["scroll with an unknown direction", { type: "scroll", value: "diagonal" }],
+    ["scroll with a capitalised direction", { type: "scroll", value: "Down" }],
+    ["scroll with an empty value", { type: "scroll", value: "" }],
+    ["scroll with a non-string value", { type: "scroll", value: 3 }],
+    ["scroll with an extra field", { type: "scroll", value: "down", amount: 2 }],
+    ["scrollIntoView with a value", { type: "scrollIntoView", value: "down" }],
+    ["close with a value", { type: "close", value: "x" }],
+    ["minimize with a value", { type: "minimize", value: "x" }],
+    ["maximize with an extra field", { type: "maximize", extra: true }],
+    ["restore with a value", { type: "restore", value: "x" }],
+    ["a legacyDefault action (dropped)", { type: "legacyDefault" }],
+  ] as const)("T17 %s is INVALID_REQUEST naming the action field without reaching the agent", async (_label, action) => {
+    await withUiInteractServer(async (client, uiInteract) => {
+      const message = invalidRequestMessage(
+        await callUiInteract(client, { commands: [{ type: "interact", ref: "r1", action }] }),
+      );
+
+      expect(message).toContain("commands[0].action");
+      expect(uiInteract).not.toHaveBeenCalled();
     });
   });
 

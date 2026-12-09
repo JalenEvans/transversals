@@ -55,10 +55,10 @@ internal static class NdjsonSessionRunner
     /// <paramref name="idleTimeout"/> of real time. The pending read is then abandoned, never awaited.
     /// </summary>
     /// <remarks>
-    /// The blocking ReadLine runs on a thread-pool thread: Console.In is a SyncTextReader whose ReadLineAsync
-    /// blocks the caller and returns a completed task, which would stop the idle timer from ever winning.
-    /// The read takes no token (console reads ignore cancellation); the delay and <paramref name="ct"/> end
-    /// the wait instead. Only one read is outstanding: a read is abandoned only on the way out.
+    /// The blocking ReadLine runs on a thread-pool thread: a synchronous reader (Console.In's SyncTextReader, or a
+    /// StreamReader over the stdin pipe, whose reads are synchronous) can block the caller inside ReadLineAsync,
+    /// which would stop the idle timer from ever winning. The read takes no token (pipe reads ignore
+    /// cancellation); the delay and <paramref name="ct"/> end the wait instead. Only one read is outstanding: a read is abandoned only on the way out.
     /// </remarks>
     private static async Task<string?> ReadLineOrIdleAsync(TextReader stdin, TimeSpan idleTimeout, CancellationToken ct)
     {

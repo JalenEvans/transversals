@@ -91,6 +91,115 @@ public sealed class SemanticSessionTests
         Assert.Empty(backend.Actions);
     }
 
+    // ---------- C-003 scroll / scrollIntoView / window-state actions ----------
+
+    public static TheoryData<string, string?, string> NewActionCapabilities => new()
+    {
+        { "scroll", "down", "Scroll" },
+        { "Scroll", "pagedown", "Scroll" },
+        { "scroll", "pageleft", "Scroll" },
+        { "scrollIntoView", null, "ScrollIntoView" },
+        { "ScrollIntoView", null, "ScrollIntoView" },
+        { "close", null, "Window" },
+        { "minimize", null, "Window" },
+        { "maximize", null, "Window" },
+        { "restore", null, "Window" },
+        { "Close", null, "Window" },
+        { "Minimize", null, "Window" },
+        { "Maximize", null, "Window" },
+        { "Restore", null, "Window" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NewActionCapabilities))]
+    public async Task T14_interact_dispatches_new_actions_unchanged_when_the_mapped_capability_is_present(
+        string kind,
+        string? value,
+        string capability)
+    {
+        BackendProxy backend = BackendWith(Node("control", "Control", "Target", capability));
+        ClockProxy clock = SemanticContract.CreateProxy<ClockProxy>("ISemanticClock");
+        object session = SemanticContract.Create("SemanticSession", backend, clock);
+        object found = (await SemanticContract.CallAsync(
+            session,
+            "FindAsync",
+            Locator("""{ "name":"Target" }"""),
+            CancellationToken.None))!;
+
+        await SemanticContract.CallAsync(
+            session,
+            "InteractAsync",
+            SemanticContract.StringProperty(found, "Reference"),
+            Action(kind, value),
+            CancellationToken.None);
+
+        Assert.Collection(backend.Actions, dispatched =>
+        {
+            Assert.Equal("control", dispatched.Id);
+            Assert.Equal(kind, dispatched.Kind);
+            Assert.Equal(value, dispatched.Value);
+        });
+    }
+
+    public static TheoryData<string, string?, string[]> NewActionsWithoutCapability => new()
+    {
+        { "scroll", "down", Array.Empty<string>() },
+        { "scroll", "down", new[] { "Invoke", "ScrollIntoView", "Window" } },
+        { "scrollIntoView", null, Array.Empty<string>() },
+        { "scrollIntoView", null, new[] { "Scroll", "Window" } },
+        { "close", null, Array.Empty<string>() },
+        { "close", null, new[] { "Scroll", "ScrollIntoView", "Invoke" } },
+        { "minimize", null, new[] { "Close" } },
+        { "maximize", null, new[] { "Invoke" } },
+        { "restore", null, new[] { "Scroll" } },
+    };
+
+    [Theory]
+    [MemberData(nameof(NewActionsWithoutCapability))]
+    public async Task T15_interact_rejects_new_actions_without_the_mapped_capability_and_does_not_dispatch(
+        string kind,
+        string? value,
+        string[] capabilities)
+    {
+        BackendProxy backend = BackendWith(Node("control", "Control", "Target", capabilities));
+        ClockProxy clock = SemanticContract.CreateProxy<ClockProxy>("ISemanticClock");
+        object session = SemanticContract.Create("SemanticSession", backend, clock);
+        object found = (await SemanticContract.CallAsync(
+            session,
+            "FindAsync",
+            Locator("""{ "name":"Target" }"""),
+            CancellationToken.None))!;
+
+        Exception error = await SemanticContract.CaptureAsync(async () =>
+            await SemanticContract.CallAsync(
+                session,
+                "InteractAsync",
+                SemanticContract.StringProperty(found, "Reference"),
+                Action(kind, value),
+                CancellationToken.None));
+
+        SemanticContract.AssertTyped(error, "SemanticCapabilityException", "CAPABILITY_UNAVAILABLE");
+        Assert.Empty(backend.Actions);
+    }
+
+    [Fact]
+    public async Task T18_new_capability_names_flow_through_snapshot_and_find_output()
+    {
+        BackendProxy backend = BackendWith(Node("control", "Window", "Target", "Scroll", "ScrollIntoView", "Window"));
+        ClockProxy clock = SemanticContract.CreateProxy<ClockProxy>("ISemanticClock");
+        object session = SemanticContract.Create("SemanticSession", backend, clock);
+
+        object found = (await SemanticContract.CallAsync(
+            session,
+            "FindAsync",
+            Locator("""{ "name":"Target" }"""),
+            CancellationToken.None))!;
+
+        Assert.Equal(
+            ["Scroll", "ScrollIntoView", "Window"],
+            ((IEnumerable<string>)found.GetType().GetProperty("Capabilities")!.GetValue(found)!).Order());
+    }
+
     [Fact]
     public async Task Interact_rejects_a_reference_from_an_older_snapshot()
     {

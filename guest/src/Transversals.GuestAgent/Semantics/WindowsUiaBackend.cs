@@ -122,6 +122,35 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 case "collapse":
                     Pattern<ExpandCollapsePattern>(element, ExpandCollapsePattern.Pattern, "Expand").Collapse();
                     break;
+                case "scroll":
+                    Scroll(element, action.Value);
+                    break;
+                case "scrollintoview":
+                    Pattern<ScrollItemPattern>(element, ScrollItemPattern.Pattern, "ScrollIntoView").ScrollIntoView();
+                    break;
+                case "close":
+                    Pattern<WindowPattern>(element, WindowPattern.Pattern, "Window").Close();
+                    break;
+                case "minimize":
+                {
+                    WindowPattern window = Pattern<WindowPattern>(element, WindowPattern.Pattern, "Window");
+                    if (!window.Current.CanMinimize)
+                        throw new SemanticCapabilityException("The window cannot be minimized.");
+                    window.SetWindowVisualState(WindowVisualState.Minimized);
+                    break;
+                }
+                case "maximize":
+                {
+                    WindowPattern window = Pattern<WindowPattern>(element, WindowPattern.Pattern, "Window");
+                    if (!window.Current.CanMaximize)
+                        throw new SemanticCapabilityException("The window cannot be maximized.");
+                    window.SetWindowVisualState(WindowVisualState.Maximized);
+                    break;
+                }
+                case "restore":
+                    Pattern<WindowPattern>(element, WindowPattern.Pattern, "Window")
+                        .SetWindowVisualState(WindowVisualState.Normal);
+                    break;
                 default:
                     throw new SemanticCapabilityException($"Unknown semantic action '{action.Kind}'.");
             }
@@ -217,6 +246,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         AddCapability<SelectionItemPattern>(element, SelectionItemPattern.Pattern, "Select", node);
         AddCapability<SelectionPattern>(element, SelectionPattern.Pattern, "Select", node);
         AddCapability<ExpandCollapsePattern>(element, ExpandCollapsePattern.Pattern, "Expand", node);
+        AddCapability<ScrollPattern>(element, ScrollPattern.Pattern, "Scroll", node);
+        AddCapability<ScrollItemPattern>(element, ScrollItemPattern.Pattern, "ScrollIntoView", node);
+        AddCapability<WindowPattern>(element, WindowPattern.Pattern, "Window", node);
         if (current.IsKeyboardFocusable) node.Capabilities.Add("Focus");
 
         return node;
@@ -237,6 +269,33 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         if (!element.TryGetCurrentPattern(pattern, out object? implementation) || implementation is not T typed)
             throw new SemanticCapabilityException($"The element does not expose the '{capability}' UI Automation pattern.");
         return typed;
+    }
+
+    private static void Scroll(AutomationElement element, string? direction)
+    {
+        (bool vertical, ScrollAmount amount) = direction?.Trim().ToLowerInvariant() switch
+        {
+            "up" => (true, ScrollAmount.SmallDecrement),
+            "down" => (true, ScrollAmount.SmallIncrement),
+            "pageup" => (true, ScrollAmount.LargeDecrement),
+            "pagedown" => (true, ScrollAmount.LargeIncrement),
+            "left" => (false, ScrollAmount.SmallDecrement),
+            "right" => (false, ScrollAmount.SmallIncrement),
+            "pageleft" => (false, ScrollAmount.LargeDecrement),
+            "pageright" => (false, ScrollAmount.LargeIncrement),
+            _ => throw new SemanticProtocolException(
+                "Scroll actions require a value of up, down, left, right, pageup, pagedown, pageleft, or pageright."),
+        };
+
+        ScrollPattern scroll = Pattern<ScrollPattern>(element, ScrollPattern.Pattern, "Scroll");
+        if (vertical ? !scroll.Current.VerticallyScrollable : !scroll.Current.HorizontallyScrollable)
+            throw new SemanticCapabilityException(
+                $"The element is not {(vertical ? "vertically" : "horizontally")} scrollable.");
+
+        if (vertical)
+            scroll.Scroll(ScrollAmount.NoAmount, amount);
+        else
+            scroll.Scroll(amount, ScrollAmount.NoAmount);
     }
 
     private static void Select(AutomationElement element, string? requestedValue)

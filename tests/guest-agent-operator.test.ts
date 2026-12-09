@@ -1082,3 +1082,244 @@ describe("NN2 take_screenshot partial metadata", () => {
     expect(result.content).toStrictEqual([{ type: "image", mimeType: "image/png", data }]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// C-002: focus-free window tools over the guest agent.
+
+const WINDOW_PNG = Buffer.from("window-png").toString("base64");
+
+function windowToolsAgent(overrides: Parameters<typeof createFakeGuestAgent>[0]["handlers"] = {}) {
+  return createFakeGuestAgent({
+    handlers: {
+      capture_window: () => ({
+        mimeType: "image/png",
+        width: 800,
+        height: 600,
+        client: { width: 1024, height: 768 },
+        data: WINDOW_PNG,
+      }),
+      window_input: () => ({ completed: true }),
+      ...overrides,
+    },
+  });
+}
+
+describe("T6 capture_window", () => {
+  it("is listed with a description stating it captures a window's client area without changing focus", async () => {
+    const connection = await connect(BASE_ENV, {
+      runCommand: fakePrlctl(),
+      spawnProcess: windowToolsAgent().spawnProcess,
+    });
+
+    const tool = (await connection.tools()).find(({ name }) => name === "capture_window");
+
+    expect(tool, "capture_window is not registered").toBeDefined();
+    expect(tool!.description).toMatch(/client area/i);
+    expect(tool!.description).toMatch(/focus/i);
+  });
+
+  it("sends exactly one capture_window command, omitting maxLongEdge when not given", async () => {
+    const agent = windowToolsAgent();
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    const result = await call("capture_window", { vmId: VM_ID, handle: 1001 });
+
+    expect(result.isError).toBeFalsy();
+    expect(nonHello(agent)).toStrictEqual([{ type: "capture_window", handle: 1001 }]);
+  });
+
+  it.each([320, 1568, 3840])("forwards maxLongEdge %i", async (maxLongEdge) => {
+    const agent = windowToolsAgent();
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    const result = await call("capture_window", { vmId: VM_ID, handle: 1001, maxLongEdge });
+
+    expect(result.isError).toBeFalsy();
+    expect(nonHello(agent)).toStrictEqual([{ type: "capture_window", handle: 1001, maxLongEdge }]);
+  });
+
+  it("returns the image unchanged plus {imageWidth, imageHeight, client} metadata", async () => {
+    const agent = windowToolsAgent();
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    const result = await call("capture_window", { vmId: VM_ID, handle: 1001 });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.content).toContainEqual(
+      expect.objectContaining({ type: "image", mimeType: "image/png", data: WINDOW_PNG }),
+    );
+    const metadata = textPayloads(result).find((payload) => isRecord(payload) && "imageWidth" in payload);
+    expect(metadata).toStrictEqual({
+      imageWidth: 800,
+      imageHeight: 600,
+      client: { width: 1024, height: 768 },
+    });
+  });
+
+  it.each([
+    ["missing", {}],
+    ["zero", { handle: 0 }],
+    ["negative", { handle: -1 }],
+    ["fractional", { handle: 1.5 }],
+    ["a string", { handle: "1001" }],
+    ["beyond the safe-integer range", { handle: Number.MAX_SAFE_INTEGER + 1 }],
+    ["valid with maxLongEdge 319", { handle: 1001, maxLongEdge: 319 }],
+    ["valid with maxLongEdge 3841", { handle: 1001, maxLongEdge: 3841 }],
+    ["valid with fractional maxLongEdge", { handle: 1001, maxLongEdge: 800.5 }],
+    ["valid with string maxLongEdge", { handle: 1001, maxLongEdge: "800" }],
+    ["valid with an unknown key", { handle: 1001, extra: true }],
+  ] as const)("rejects %s host-side without contacting the agent", async (_label, args) => {
+    const agent = windowToolsAgent();
+    const connection = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    await expectHostRejected(connection, agent, "capture_window", args);
+  });
+
+  it.each(["NOT_FOUND", "INVALID_REQUEST", "BACKEND_FAILURE"])(
+    "surfaces agent %s as the same tool error code",
+    async (code) => {
+      const agent = windowToolsAgent({
+        capture_window: () => {
+          throw new AgentFailure(code, `agent said ${code}`);
+        },
+      });
+      const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+      const result = await call("capture_window", { vmId: VM_ID, handle: 4040 });
+
+      expect(errorOf(result)).toMatchObject({ code });
+    },
+  );
+
+  it("rejects a vmId that is not the configured VM with INVALID_IDENTIFIER", async () => {
+    const agent = windowToolsAgent();
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    const result = await call("capture_window", { vmId: OTHER_VM_ID, handle: 1001 });
+
+    expect(errorOf(result)).toMatchObject({ code: "INVALID_IDENTIFIER" });
+    expect(nonHello(agent)).toHaveLength(0);
+  });
+});
+
+describe("T13 window_input", () => {
+  it("is listed in tools/list", async () => {
+    const connection = await connect(BASE_ENV, {
+      runCommand: fakePrlctl(),
+      spawnProcess: windowToolsAgent().spawnProcess,
+    });
+
+    expect(await connection.toolNames()).toContain("window_input");
+  });
+
+  it.each([
+    ["settext", { action: "settext", text: "hello" }],
+    ["settext with empty text (clears)", { action: "settext", text: "" }],
+    ["type", { action: "type", text: "hello world" }],
+    ["keys", { action: "keys", keys: "ctrl+shift+s" }],
+    ["click without coordinates", { action: "click" }],
+    ["click with coordinates", { action: "click", x: 0, y: 12 }],
+    ["right click with coordinates", { action: "click", x: 5, y: 6, button: "right" }],
+    ["left double-click with coordinates", { action: "click", x: 5, y: 6, button: "left", double: true }],
+    ["click with double:false and coordinates", { action: "click", x: 7, y: 8, double: false }],
+  ] as const)("forwards %s as exactly one window_input command with no extra fields", async (_label, fields) => {
+    const agent = windowToolsAgent();
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    const result = await call("window_input", { vmId: VM_ID, handle: 1001, ...fields });
+
+    expect(result.isError).toBeFalsy();
+    expect(nonHello(agent)).toStrictEqual([{ type: "window_input", handle: 1001, ...fields }]);
+    expect(findInText(result, (candidate) => candidate.completed === true)).toBeDefined();
+  });
+
+  it("accepts the boundary lengths for settext/type text (16384) and keys (64)", async () => {
+    const agent = windowToolsAgent();
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+    const text = "t".repeat(16_384);
+    const keys = "k".repeat(64);
+
+    const set = await call("window_input", { vmId: VM_ID, handle: 7, action: "settext", text });
+    const typed = await call("window_input", { vmId: VM_ID, handle: 7, action: "type", text });
+    const pressed = await call("window_input", { vmId: VM_ID, handle: 7, action: "keys", keys });
+
+    expect(set.isError).toBeFalsy();
+    expect(typed.isError).toBeFalsy();
+    expect(pressed.isError).toBeFalsy();
+    expect(nonHello(agent)).toStrictEqual([
+      { type: "window_input", handle: 7, action: "settext", text },
+      { type: "window_input", handle: 7, action: "type", text },
+      { type: "window_input", handle: 7, action: "keys", keys },
+    ]);
+  });
+
+  it.each([
+    ["missing handle", { action: "type", text: "a" }],
+    ["zero handle", { handle: 0, action: "type", text: "a" }],
+    ["negative handle", { handle: -1, action: "type", text: "a" }],
+    ["fractional handle", { handle: 1.5, action: "type", text: "a" }],
+    ["string handle", { handle: "1001", action: "type", text: "a" }],
+    ["handle beyond the safe-integer range", { handle: Number.MAX_SAFE_INTEGER + 1, action: "type", text: "a" }],
+    ["missing action", { handle: 1001, text: "a" }],
+    ["unknown action", { handle: 1001, action: "scroll", text: "a" }],
+    ["settext without text", { handle: 1001, action: "settext" }],
+    ["settext with text over 16384", { handle: 1001, action: "settext", text: "x".repeat(16_385) }],
+    ["settext with non-string text", { handle: 1001, action: "settext", text: 5 }],
+    ["settext with a keys field", { handle: 1001, action: "settext", text: "a", keys: "enter" }],
+    ["type without text", { handle: 1001, action: "type" }],
+    ["type with empty text", { handle: 1001, action: "type", text: "" }],
+    ["type with text over 16384", { handle: 1001, action: "type", text: "x".repeat(16_385) }],
+    ["type with a keys field", { handle: 1001, action: "type", text: "a", keys: "enter" }],
+    ["type with a click field", { handle: 1001, action: "type", text: "a", x: 1 }],
+    ["type with an unknown key", { handle: 1001, action: "type", text: "a", extra: true }],
+    ["keys without keys", { handle: 1001, action: "keys" }],
+    ["keys with empty keys", { handle: 1001, action: "keys", keys: "" }],
+    ["keys over 64 chars", { handle: 1001, action: "keys", keys: "k".repeat(65) }],
+    ["keys with a text field", { handle: 1001, action: "keys", keys: "enter", text: "a" }],
+    ["keys with a click field", { handle: 1001, action: "keys", keys: "enter", y: 2 }],
+    ["click without y", { handle: 1001, action: "click", x: 1 }],
+    ["click without x", { handle: 1001, action: "click", y: 1 }],
+    ["click with negative x", { handle: 1001, action: "click", x: -1, y: 2 }],
+    ["click with negative y", { handle: 1001, action: "click", x: 1, y: -2 }],
+    ["click with non-integer x", { handle: 1001, action: "click", x: 1.5, y: 2 }],
+    ["click with string y", { handle: 1001, action: "click", x: 1, y: "2" }],
+    ["right click without coordinates", { handle: 1001, action: "click", button: "right" }],
+    ["double click without coordinates", { handle: 1001, action: "click", double: true }],
+    ["click with unsupported button", { handle: 1001, action: "click", x: 1, y: 2, button: "middle" }],
+    ["click with non-boolean double", { handle: 1001, action: "click", x: 1, y: 2, double: "yes" }],
+    ["click with a text field", { handle: 1001, action: "click", x: 1, y: 2, text: "a" }],
+    ["click with a keys field", { handle: 1001, action: "click", x: 1, y: 2, keys: "enter" }],
+    ["valid click with an unknown top-level key", { handle: 1001, action: "click", extra: true }],
+  ] as const)("rejects %s host-side without contacting the agent", async (_label, args) => {
+    const agent = windowToolsAgent();
+    const connection = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    await expectHostRejected(connection, agent, "window_input", args);
+  });
+
+  it.each(["NOT_FOUND", "INVALID_REQUEST", "BACKEND_FAILURE"])(
+    "surfaces agent %s as the same tool error code",
+    async (code) => {
+      const agent = windowToolsAgent({
+        window_input: () => {
+          throw new AgentFailure(code, `agent said ${code}`);
+        },
+      });
+      const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+      const result = await call("window_input", { vmId: VM_ID, handle: 4040, action: "click" });
+
+      expect(errorOf(result)).toMatchObject({ code });
+    },
+  );
+
+  it("rejects a vmId that is not the configured VM with INVALID_IDENTIFIER", async () => {
+    const agent = windowToolsAgent();
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    const result = await call("window_input", { vmId: OTHER_VM_ID, handle: 1001, action: "click" });
+
+    expect(errorOf(result)).toMatchObject({ code: "INVALID_IDENTIFIER" });
+    expect(nonHello(agent)).toHaveLength(0);
+  });
+});

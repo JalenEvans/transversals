@@ -188,9 +188,12 @@ public sealed class SemanticSession
         return current;
     }
 
-    private static string NormalizeCapability(string kind) => kind.Trim() switch
+    private static string NormalizeCapability(string kind) => kind.Trim().ToLowerInvariant() switch
     {
-        string value when value.Equals("Collapse", StringComparison.OrdinalIgnoreCase) => "Expand",
+        "collapse" => "Expand",
+        "scroll" => "Scroll",
+        "scrollintoview" => "ScrollIntoView",
+        "close" or "minimize" or "maximize" or "restore" => "Window",
         _ => kind.Trim(),
     };
 

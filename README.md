@@ -54,10 +54,18 @@ All tools take the configured `vmId`.
 | `send_input` | Type text, press a key chord (e.g. `ctrl+shift+s`), or click at coordinates. |
 | `list_windows` | List top-level windows with handles, titles, and owning processes. |
 | `focus_window` | Bring a window to the foreground by handle from `list_windows`. |
+| `capture_window` | Capture one window's client area as a PNG without changing focus. Takes a `handle` (from `list_windows` or a `WindowHandle` from `ui_find`/`ui_snapshot`) and optional `maxLongEdge`. Returns `{imageWidth, imageHeight, client}`. |
+| `window_input` | Focus-free, message-based input to one window or control by `handle`: `settext`, `type`, `keys`, or `click`. Never moves focus or the cursor. |
 | `ui_snapshot` | Capture a bounded UI Automation tree. |
 | `ui_find` | Find one element with a semantic locator. |
-| `ui_interact` | Run an ordered, fail-fast batch of 1–50 semantic commands (find, interact, assert, wait). |
+| `ui_interact` | Run an ordered, fail-fast batch of 1–50 semantic commands (find, interact, assert, wait). Interact actions: `invoke`, `focus`, `toggle`, `expand`, `collapse`, `value`, `select`, `scroll`, `scrollIntoView`, `close`, `minimize`, `maximize`, `restore`. |
 | `vm_restore` | Restore the VM to `transversals-baseline`. **Destructive**: requires `confirm: true` and discards all guest changes since the baseline. |
+
+**Window capture and focus-free input.** `capture_window` image pixels map to `window_input` click coordinates (client-area pixels) with `x = px * client.width / imageWidth` (same for `y`). Limits:
+
+- `capture_window`: minimized windows return `CAPABILITY_UNAVAILABLE` asking you to restore them first, and empty windows return the same code; GPU/DirectX content may capture black; right-to-left (mirrored) windows are unsupported, so use `take_screenshot`.
+- `window_input`: success means the message was delivered, not that the app acted on it. Clicks hit-test to the deepest enabled child. `type` inserts at the control's caret/selection, so after `settext` the text may prepend or replace; use `settext` with the full text to set a value (and for bulk text). Slow targets are paced, and typing stops with an error after 25 s. `keys` don't apply modifiers: ctrl/shift chords deliver the plain key (`ctrl+a` types "a"), and alt chords may trigger menu access keys. Use `ui_interact` `invoke` for shortcuts and `keys` for navigation. Elevated windows reject messages (UIPI).
+- `ui_interact`: `scroll` takes `value` of `up`, `down`, `left`, `right`, `pageup`, `pagedown`, `pageleft`, or `pageright`. The element must list the matching capability (`Scroll`, `ScrollIntoView`, or `Window` for `close`/`minimize`/`maximize`/`restore`). `minimize`, `maximize` and `restore` may change the foreground window.
 
 **Click coordinates.** `send_input` click `x`/`y` are virtual-screen pixels, not screenshot pixels. For a point `(px, py)` in a screenshot:
 
@@ -126,6 +134,8 @@ transversals config set agentExecutable '<guest path to Transversals.GuestAgent.
 2. Make sure no old agent is running. Setup reports "in use" otherwise. Close MCP sessions; note that the OpenCode service keeps an MCP `serve` alive, so you may also need to stop the agent in the guest: `Get-Process Transversals.GuestAgent | Stop-Process`.
 3. Rerun `transversals setup`.
 4. Refresh the baseline snapshot: the existing `transversals-baseline` is left unchanged and still holds the **old agent**, so `vm_restore` would bring it back. Delete the snapshot (Parallels Snapshot Manager, or `prlctl snapshot-delete <vm> --id <snapshot-id>`) and rerun `setup`. Setup warns about this, and `transversals doctor` flags a stale agent.
+
+`capture_window`, `window_input`, and the new `ui_interact` actions need the updated guest agent. When building from source, run `npm run guest:publish` before `transversals setup`. Non-ASCII text (e.g. accented characters, emoji) sent to the guest also arrives intact only with the updated agent.
 
 `transversals stream` needs the guest agent from the same version. Against an older agent, a stream trips the 10 s first-frame watchdog and prints a hint.
 

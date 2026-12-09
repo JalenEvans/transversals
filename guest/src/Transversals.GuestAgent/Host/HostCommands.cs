@@ -5,7 +5,10 @@ using Transversals.GuestAgent.Semantics;
 
 namespace Transversals.GuestAgent.Host;
 
-/// <summary>Validates and dispatches host-level protocol commands (hello, exec, screenshot, input, windows).</summary>
+/// <summary>
+/// Validates and dispatches host-level protocol commands (hello, exec, screenshot, input, windows, capture_window,
+/// window_input).
+/// </summary>
 internal static class HostCommands
 {
     internal const int DefaultExecTimeoutMs = 30_000;
@@ -19,7 +22,7 @@ internal static class HostCommands
     internal const int MaxChordKeys = 6;
 
     public static bool IsHostCommand(string type) =>
-        type is "hello" or "exec" or "screenshot" or "input" or "windows";
+        type is "hello" or "exec" or "screenshot" or "input" or "windows" or "capture_window" or "window_input";
 
     public static async Task<object?> ExecuteAsync(
         string type,
@@ -53,6 +56,12 @@ internal static class HostCommands
 
             case "windows":
                 return Windows(command, ports.Windows);
+
+            case "capture_window":
+                return CaptureWindow(command, ports.WindowCapture, resultByteBudget, jsonOptions);
+
+            case "window_input":
+                return WindowInput(command, ports.WindowMessenger);
 
             default:
                 throw new InvalidOperationException($"'{type}' is not a host command.");
@@ -98,30 +107,174 @@ internal static class HostCommands
 
         // The source rect lets clients map image pixels back to virtual-screen coordinates.
         ScreenBounds source = screen.VirtualScreen;
+        return FitToByteBudget(
+            maxLongEdge,
+            edge =>
+            {
+                CapturedImage image = screen.Capture(edge);
+                return new ScreenshotResult
+                {
+                    Width = image.Width,
+                    Height = image.Height,
+                    Screen = new ScreenRect
+                    {
+                        Left = source.Left,
+                        Top = source.Top,
+                        Width = source.Width,
+                        Height = source.Height,
+                    },
+                    Data = Convert.ToBase64String(image.Png),
+                };
+            },
+            "Screenshot",
+            resultByteBudget,
+            jsonOptions);
+    }
+
+    private static CaptureWindowResult CaptureWindow(
+        JsonElement command,
+        IWindowCapture capture,
+        int resultByteBudget,
+        JsonSerializerOptions jsonOptions)
+    {
+        long handle = ReadRequiredHandle(command, "capture_window");
+        int maxLongEdge = ReadOptionalInt32(command, "maxLongEdge", "capture_window") ?? DefaultMaxLongEdge;
+        if (maxLongEdge is < MinMaxLongEdge or > MaxMaxLongEdge)
+            throw new SemanticProtocolException(
+                $"capture_window: 'maxLongEdge' must be between {MinMaxLongEdge} and {MaxMaxLongEdge}.");
+
+        // The client size lets clients map image pixels back to window client coordinates (window_input click).
+        return FitToByteBudget(
+            maxLongEdge,
+            edge =>
+            {
+                WindowCaptureResult captured = capture.Capture(handle, edge)
+                    ?? throw new SemanticNotFoundException($"capture_window: no window with handle {handle}.");
+                return new CaptureWindowResult
+                {
+                    Width = captured.Image.Width,
+                    Height = captured.Image.Height,
+                    Client = new ClientSize { Width = captured.ClientWidth, Height = captured.ClientHeight },
+                    Data = Convert.ToBase64String(captured.Image.Png),
+                };
+            },
+            "Window capture",
+            resultByteBudget,
+            jsonOptions);
+    }
+
+    /// <summary>
+    /// Builds an image result at <paramref name="maxLongEdge"/>, halving the edge (floor <see cref="MinMaxLongEdge"/>)
+    /// until the serialized result fits <paramref name="resultByteBudget"/>.
+    /// </summary>
+    private static T FitToByteBudget<T>(
+        int maxLongEdge,
+        Func<int, T> build,
+        string label,
+        int resultByteBudget,
+        JsonSerializerOptions jsonOptions)
+    {
         int edge = maxLongEdge;
         while (true)
         {
-            CapturedImage image = screen.Capture(edge);
-            ScreenshotResult result = new()
-            {
-                Width = image.Width,
-                Height = image.Height,
-                Screen = new ScreenRect
-                {
-                    Left = source.Left,
-                    Top = source.Top,
-                    Width = source.Width,
-                    Height = source.Height,
-                },
-                Data = Convert.ToBase64String(image.Png),
-            };
+            T result = build(edge);
             int bytes = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(result, jsonOptions));
             if (bytes <= resultByteBudget) return result;
             if (edge <= MinMaxLongEdge)
                 throw new SemanticBackendException(
-                    $"Screenshot exceeded the {resultByteBudget}-byte result budget even at maxLongEdge {MinMaxLongEdge}.");
+                    $"{label} exceeded the {resultByteBudget}-byte result budget even at maxLongEdge {MinMaxLongEdge}.");
             edge = Math.Max(MinMaxLongEdge, edge / 2);
         }
+    }
+
+    private static object WindowInput(JsonElement command, IWindowMessenger messenger)
+    {
+        long handle = ReadRequiredHandle(command, "window_input");
+        string action = ReadRequiredAction(command, "window_input");
+
+        // Validate every argument before touching the window, then check existence once, then dispatch.
+        Action send;
+        switch (action)
+        {
+            case "settext":
+            {
+                string? text = ReadOptionalString(command, "text");
+                if (text is null || text.Length > MaxTypeTextLength)
+                    throw new SemanticProtocolException(
+                        $"window_input settext: 'text' must be a string of 0 to {MaxTypeTextLength} characters.");
+                send = () => messenger.SetText(handle, text);
+                break;
+            }
+
+            case "type":
+            {
+                string? text = ReadOptionalString(command, "text");
+                if (text is null || text.Length is < 1 or > MaxTypeTextLength)
+                    throw new SemanticProtocolException(
+                        $"window_input type: 'text' must be a string of 1 to {MaxTypeTextLength} characters.");
+                send = () => messenger.TypeText(handle, text);
+                break;
+            }
+
+            case "keys":
+            {
+                string keys = ReadOptionalString(command, "keys")
+                    ?? throw new SemanticProtocolException("window_input keys: 'keys' must be a string such as \"ctrl+s\".");
+                string[] chord = keys.Split('+').Select(key => key.Trim().ToLowerInvariant()).ToArray();
+                if (chord.Length is < 1 or > MaxChordKeys)
+                    throw new SemanticProtocolException($"window_input keys: a chord must contain 1 to {MaxChordKeys} keys.");
+                foreach (string key in chord)
+                {
+                    if (key.Length == 0 || !messenger.IsKnownKey(key))
+                        throw new SemanticProtocolException($"window_input keys: unknown key '{key}' in chord '{keys}'.");
+                }
+                send = () => messenger.SendChord(handle, chord);
+                break;
+            }
+
+            case "click":
+            {
+                int? x = ReadOptionalInt32(command, "x", "window_input click");
+                int? y = ReadOptionalInt32(command, "y", "window_input click");
+                if (x.HasValue != y.HasValue)
+                    throw new SemanticProtocolException("window_input click: 'x' and 'y' must be given together or not at all.");
+                if (x < 0 || y < 0)
+                    throw new SemanticProtocolException("window_input click: 'x' and 'y' must be non-negative client coordinates.");
+
+                string? button = ReadOptionalString(command, "button")?.ToLowerInvariant();
+                MouseButton mouseButton = (button ?? "left") switch
+                {
+                    "left" => MouseButton.Left,
+                    "right" => MouseButton.Right,
+                    _ => throw new SemanticProtocolException("window_input click: 'button' must be 'left' or 'right'."),
+                };
+                bool isDouble = ReadOptionalBoolean(command, "double", "window_input click") ?? false;
+                if (x is null && (mouseButton != MouseButton.Left || isDouble))
+                    throw new SemanticProtocolException(
+                        "window_input click: without 'x' and 'y' only a left single click (BM_CLICK) is supported.");
+                send = () => messenger.Click(handle, x, y, mouseButton, isDouble);
+                break;
+            }
+
+            default:
+                throw new SemanticProtocolException(
+                    $"window_input: unsupported action '{action}'. Expected settext, type, keys, or click.");
+        }
+
+        if (!messenger.Exists(handle))
+            throw new SemanticNotFoundException($"window_input: no window with handle {handle}.");
+        send();
+        return new { completed = true };
+    }
+
+    private static long ReadRequiredHandle(JsonElement command, string commandName)
+    {
+        if (!command.TryGetProperty("handle", out JsonElement value) ||
+            value.ValueKind != JsonValueKind.Number ||
+            !value.TryGetInt64(out long handle) ||
+            handle <= 0)
+            throw new SemanticProtocolException($"{commandName}: 'handle' must be a positive integer.");
+        return handle;
     }
 
     private static object Input(JsonElement command, IInputSender input, IScreenCapture screen)
@@ -204,10 +357,7 @@ internal static class HostCommands
 
             case "focus":
             {
-                if (!command.TryGetProperty("handle", out JsonElement value) ||
-                    value.ValueKind != JsonValueKind.Number ||
-                    !value.TryGetInt64(out long handle))
-                    throw new SemanticProtocolException("windows focus: 'handle' must be an integer.");
+                long handle = ReadRequiredHandle(command, "windows focus");
                 if (!windows.Focus(handle))
                     throw new SemanticNotFoundException($"windows focus: no window with handle {handle}.");
                 return new { completed = true };
@@ -277,6 +427,21 @@ internal static class HostCommands
         public int Height { get; init; }
         public ScreenRect Screen { get; init; } = new();
         public string Data { get; init; } = string.Empty;
+    }
+
+    private sealed class CaptureWindowResult
+    {
+        public string MimeType { get; init; } = "image/png";
+        public int Width { get; init; }
+        public int Height { get; init; }
+        public ClientSize Client { get; init; } = new();
+        public string Data { get; init; } = string.Empty;
+    }
+
+    private sealed class ClientSize
+    {
+        public int Width { get; init; }
+        public int Height { get; init; }
     }
 
     private sealed class ScreenRect

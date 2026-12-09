@@ -78,6 +78,58 @@ internal sealed class FakeWindowManager : IWindowManager
     }
 }
 
+internal sealed class FakeWindowCapture : IWindowCapture
+{
+    public List<(long Handle, int MaxLongEdge)> Requests { get; } = [];
+
+    public int ClientWidth { get; set; } = 640;
+    public int ClientHeight { get; set; } = 480;
+
+    /// <summary>Null result means "not a window".</summary>
+    public bool HandleIsWindow { get; set; } = true;
+
+    public Func<int, CapturedImage> Factory { get; set; } =
+        maxLongEdge => new CapturedImage(maxLongEdge, maxLongEdge / 2, [0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4]);
+
+    public WindowCaptureResult? Capture(long handle, int maxLongEdge)
+    {
+        Requests.Add((handle, maxLongEdge));
+        return HandleIsWindow ? new WindowCaptureResult(Factory(maxLongEdge), ClientWidth, ClientHeight) : null;
+    }
+}
+
+internal sealed class FakeWindowMessenger : IWindowMessenger
+{
+    public HashSet<string> KnownKeys { get; } =
+        ["ctrl", "shift", "alt", "win", "enter", "tab", "esc", "a", "c", "s", "v", "f4"];
+
+    public bool WindowExists { get; set; } = true;
+    public List<long> ExistsQueries { get; } = [];
+    public List<(long Handle, string Text)> SetTexts { get; } = [];
+    public List<(long Handle, string Text)> TypedTexts { get; } = [];
+    public List<(long Handle, IReadOnlyList<string> Keys)> Chords { get; } = [];
+    public List<(long Handle, int? X, int? Y, MouseButton Button, bool IsDouble)> Clicks { get; } = [];
+
+    public int CallCount => SetTexts.Count + TypedTexts.Count + Chords.Count + Clicks.Count;
+
+    public bool Exists(long handle)
+    {
+        ExistsQueries.Add(handle);
+        return WindowExists;
+    }
+
+    public bool IsKnownKey(string key) => KnownKeys.Contains(key);
+
+    public void SetText(long handle, string text) => SetTexts.Add((handle, text));
+
+    public void TypeText(long handle, string text) => TypedTexts.Add((handle, text));
+
+    public void SendChord(long handle, IReadOnlyList<string> keys) => Chords.Add((handle, keys.ToArray()));
+
+    public void Click(long handle, int? x, int? y, MouseButton button, bool isDouble) =>
+        Clicks.Add((handle, x, y, button, isDouble));
+}
+
 internal sealed class StubSemanticBackend(SemanticNode root) : ISemanticBackend
 {
     public List<(string Id, string Kind)> Actions { get; } = [];
@@ -112,6 +164,8 @@ internal sealed class HostHarness
     public FakeScreenCapture Screen { get; } = new();
     public FakeInputSender Input { get; } = new();
     public FakeWindowManager Windows { get; } = new();
+    public FakeWindowCapture WindowCapture { get; } = new();
+    public FakeWindowMessenger WindowMessenger { get; } = new();
     public StubSemanticBackend Backend { get; }
     public NdjsonProtocolHandler Handler { get; }
 
@@ -119,7 +173,7 @@ internal sealed class HostHarness
     {
         Backend = new StubSemanticBackend(CreateRoot());
         SemanticSession session = new(Backend, new StubSemanticClock());
-        GuestHostPorts ports = new(Info, Process, Screen, Input, Windows);
+        GuestHostPorts ports = new(Info, Process, Screen, Input, Windows, WindowCapture, WindowMessenger);
         Handler = (withPorts, responseByteBudget) switch
         {
             (true, int budget) => new NdjsonProtocolHandler(session, ports, budget),

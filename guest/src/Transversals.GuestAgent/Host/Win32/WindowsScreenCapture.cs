@@ -17,9 +17,10 @@ public sealed class WindowsScreenCapture : IScreenCapture, IJpegFrameSource
 {
     public ScreenBounds VirtualScreen => ReadVirtualScreen();
 
-    public CapturedImage Capture(int maxLongEdge)
+    public CapturedImage Capture(int maxLongEdge) => EncodeOpaquePng(CaptureBitmap(maxLongEdge));
+
+    internal static CapturedImage EncodeOpaquePng(BitmapSource source)
     {
-        BitmapSource source = CaptureBitmap(maxLongEdge);
         // GDI leaves alpha 0 on every pixel, so a 32-bit PNG renders fully transparent; drop the alpha channel.
         BitmapSource opaque = new FormatConvertedBitmap(source, PixelFormats.Bgr24, null, 0);
         PngBitmapEncoder encoder = new();
@@ -102,7 +103,7 @@ public sealed class WindowsScreenCapture : IScreenCapture, IJpegFrameSource
         NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN),
         NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN));
 
-    private static (int Width, int Height) FitLongEdge(int width, int height, int maxLongEdge)
+    internal static (int Width, int Height) FitLongEdge(int width, int height, int maxLongEdge)
     {
         int longEdge = Math.Max(width, height);
         if (longEdge <= maxLongEdge) return (width, height);
