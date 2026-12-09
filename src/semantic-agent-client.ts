@@ -47,6 +47,7 @@ export type SemanticLocator = {
 
 export type SemanticScope = {
   processId?: number;
+  windowHandle?: number;
   windowName?: string;
   windowLocator?: SemanticLocator;
   maxDepth?: number;

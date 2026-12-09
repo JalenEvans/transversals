@@ -152,6 +152,45 @@ public sealed class NdjsonProtocolTests
         Assert.Equal(0, root.GetProperty("error").GetProperty("commandIndex").GetInt32());
     }
 
+    [Theory]
+    [InlineData("""{"type":"snapshot","scope":{"windowHandel":262658}}""")]
+    [InlineData("""{"type":"find","locator":{"automationId":"stop"},"scope":{"processId":4120,"unexpected":true}}""")]
+    public async Task Unknown_scope_key_returns_invalid_request(string command)
+    {
+        (object handler, BackendProxy backend) = CreateHandler();
+
+        string response = (string)(await SemanticContract.CallAsync(
+            handler,
+            "HandleLineAsync",
+            $$"""{"id":"unknown-scope-key","commands":[{{command}}]}""",
+            CancellationToken.None))!;
+
+        using JsonDocument parsed = JsonDocument.Parse(response);
+        JsonElement root = parsed.RootElement;
+        Assert.Equal("error", root.GetProperty("status").GetString());
+        Assert.Equal("INVALID_REQUEST", root.GetProperty("error").GetProperty("code").GetString());
+        Assert.Equal(0, root.GetProperty("error").GetProperty("commandIndex").GetInt32());
+        Assert.Empty(backend.Actions);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"snapshot","scope":{"windowHandle":262658}}""")]
+    [InlineData("""{"type":"find","locator":{"automationId":"stop"},"scope":{"windowHandle":262658,"processId":4120,"windowName":"App"}}""")]
+    public async Task Scope_with_window_handle_is_accepted(string command)
+    {
+        (object handler, _) = CreateHandler();
+
+        string response = (string)(await SemanticContract.CallAsync(
+            handler,
+            "HandleLineAsync",
+            $$"""{"id":"window-handle-scope","commands":[{{command}}]}""",
+            CancellationToken.None))!;
+
+        using JsonDocument parsed = JsonDocument.Parse(response);
+        Assert.Equal("ok", parsed.RootElement.GetProperty("status").GetString());
+        Assert.Equal(1, parsed.RootElement.GetProperty("results").GetArrayLength());
+    }
+
     [Fact]
     public async Task Oversized_snapshot_is_valid_and_reports_credible_truncation_with_an_injected_budget()
     {

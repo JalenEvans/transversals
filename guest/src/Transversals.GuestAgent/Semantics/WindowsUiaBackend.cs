@@ -33,6 +33,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             root.Role = "Desktop";
             remaining--;
             bool requiresWindowMatch = scope.ProcessId is not null ||
+                                       scope.WindowHandle is not null ||
                                        !string.IsNullOrWhiteSpace(scope.WindowName);
             bool matchedWindow = false;
 
@@ -368,6 +369,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     {
         AutomationElement.AutomationElementInformation current = element.Current;
         if (scope.ProcessId is int processId && current.ProcessId != processId) return false;
+        if (scope.WindowHandle is long windowHandle && current.NativeWindowHandle != windowHandle) return false;
         return string.IsNullOrWhiteSpace(scope.WindowName) ||
                string.Equals(current.Name, scope.WindowName, StringComparison.OrdinalIgnoreCase);
     }

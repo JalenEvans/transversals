@@ -560,3 +560,112 @@ describe("UI ui_interact command schema and errors", () => {
     });
   });
 });
+
+// WH1–WH2 semantic scope accepts a top-level window handle (HWND).
+async function withSemanticScopeServer(
+  run: (client: Client, operator: Operator) => Promise<void>,
+): Promise<void> {
+  const createServer = requiredExport<(operator: Operator) => ConnectableServer>("createServer");
+  const operator: Operator = {
+    getStatus: vi.fn(),
+    start: vi.fn(),
+    runPowerShell: vi.fn(),
+    takeScreenshot: vi.fn(),
+    sendInput: vi.fn(),
+    listWindows: vi.fn(),
+    focusWindow: vi.fn(),
+    restore: vi.fn(),
+    uiSnapshot: vi.fn().mockResolvedValue({ role: "Desktop" }),
+    uiFind: vi.fn().mockResolvedValue({ ref: "semantic-ref-1" }),
+    uiInteract: vi.fn().mockResolvedValue({ results: [] }),
+  };
+  const server = createServer(operator);
+  const client = new Client({ name: "semantic-scope-contract-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    await run(client, operator);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
+
+describe("WH semantic scope windowHandle", () => {
+  const windowScope = { windowHandle: 262_658, processId: 4_120 };
+  const scopeLocator = { role: "Button", name: "Stop" };
+
+  it("WH1 ui_snapshot forwards a scope windowHandle to the operator unchanged", async () => {
+    await withSemanticScopeServer(async (client, operator) => {
+      const result = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { vmId: UI_VM_ID, scope: windowScope },
+      });
+
+      expect(result).not.toMatchObject({ isError: true });
+      expect(operator.uiSnapshot).toHaveBeenCalledWith(UI_VM_ID, windowScope);
+    });
+  });
+
+  it("WH1 ui_find forwards a scope windowHandle to the operator unchanged", async () => {
+    await withSemanticScopeServer(async (client, operator) => {
+      const result = await client.callTool({
+        name: "ui_find",
+        arguments: { vmId: UI_VM_ID, locator: scopeLocator, scope: windowScope },
+      });
+
+      expect(result).not.toMatchObject({ isError: true });
+      expect(operator.uiFind).toHaveBeenCalledWith(UI_VM_ID, scopeLocator, windowScope);
+    });
+  });
+
+  it("WH1 ui_interact forwards a scope windowHandle on every scoped command type unchanged", async () => {
+    await withSemanticScopeServer(async (client, operator) => {
+      const commands = [
+        { type: "snapshot", scope: windowScope },
+        { type: "find", locator: scopeLocator, scope: windowScope },
+        { type: "assert", locator: scopeLocator, assertion: { property: "IsEnabled", equals: "True" }, scope: windowScope },
+        {
+          type: "wait",
+          locator: scopeLocator,
+          assertion: { property: "IsEnabled", equals: "True" },
+          timeoutMs: 1_000,
+          scope: windowScope,
+        },
+      ];
+
+      const result = await client.callTool({
+        name: "ui_interact",
+        arguments: { vmId: UI_VM_ID, commands },
+      });
+
+      expect(result).not.toMatchObject({ isError: true });
+      expect(operator.uiInteract).toHaveBeenCalledWith(UI_VM_ID, commands);
+    });
+  });
+
+  it.each([
+    ["zero", 0],
+    ["negative", -1],
+    ["fractional", 1.5],
+    ["a string", "262658"],
+  ])("WH2 a %s windowHandle is rejected with INVALID_REQUEST", async (_label, windowHandle) => {
+    await withSemanticScopeServer(async (client, operator) => {
+      expectInvalidRequest(
+        await client.callTool({
+          name: "ui_snapshot",
+          arguments: { vmId: UI_VM_ID, scope: { windowHandle } },
+        }),
+      );
+      expectInvalidRequest(
+        await client.callTool({
+          name: "ui_interact",
+          arguments: { vmId: UI_VM_ID, commands: [{ type: "snapshot", scope: { windowHandle } }] },
+        }),
+      );
+      expect(operator.uiSnapshot).not.toHaveBeenCalled();
+      expect(operator.uiInteract).not.toHaveBeenCalled();
+    });
+  });
+});

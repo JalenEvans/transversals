@@ -61,9 +61,11 @@ public sealed class SemanticAssertion
     public bool? Exists { get; set; }
 }
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed class SemanticScope
 {
     public int? ProcessId { get; set; }
+    public long? WindowHandle { get; set; }
     public string? WindowName { get; set; }
     public SemanticLocator? WindowLocator { get; set; }
     public int MaxDepth { get; set; } = 12;

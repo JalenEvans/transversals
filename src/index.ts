@@ -504,9 +504,12 @@ const semanticLocatorSchema: z.ZodType<SemanticLocator> = z.lazy(() =>
     ),
 );
 
+const windowHandleSchema = z.number().int().positive();
+
 const semanticScopeSchema: z.ZodType<SemanticScope> = z
   .object({
     processId: z.number().int().positive().optional(),
+    windowHandle: windowHandleSchema.optional(),
     windowName: locatorTextSchema.optional(),
     windowLocator: semanticLocatorSchema.optional(),
     maxDepth: z.number().int().min(0).max(64).optional(),
@@ -672,7 +675,7 @@ const SEMANTIC_COMMANDS_DESCRIPTION = [
   '- {"type":"wait","locator","assertion","timeoutMs"?,"pollIntervalMs"?,"scope"?} - poll until the assertion holds; timeoutMs default 10000 (0-120000), pollIntervalMs default 100 (1-10000).',
   'ref: a reference from a snapshot/find result, or "$last" (the element from the most recent find, assert or wait in this batch; after a snapshot, its root).',
   "locator: at least one of automationId, role, name, text, value, ancestor, descendant, sibling (nested locators); optional fuzzy, index.",
-  "scope (all optional): processId, windowName, windowLocator, maxDepth default 12 (0-64), maxNodes default 1000 (1-10000).",
+  "scope (all optional; window filters combine): processId, windowHandle (top-level HWND from list_windows; use it to target one of several windows of the same app), windowName, windowLocator, maxDepth default 12 (0-64), maxNodes default 1000 (1-10000).",
   'assertion: {"property", plus at least one of "equals", "notEquals", "contains" (strings) or "exists" (boolean: value is non-empty)}.',
   "property: Role, Name, AutomationId, ClassName, ProcessId, WindowHandle, IsEnabled, IsOffscreen, HasKeyboardFocus, Value, Text, Capabilities (comma-joined, e.g. Invoke, Value, Toggle, Select, Expand, Focus, Scroll, ScrollIntoView, Window). Names and comparisons ignore case; booleans compare as True/False.",
   'Example: [{"type":"find","locator":{"role":"Button","name":"Stop"}},{"type":"interact","ref":"$last","action":{"type":"invoke"}}]',
@@ -681,7 +684,6 @@ const SEMANTIC_COMMANDS_DESCRIPTION = [
 const inputTextSchema = z.string().min(1).max(INPUT_TEXT_MAX_LENGTH);
 const inputKeysSchema = z.string().min(1).max(INPUT_KEYS_MAX_LENGTH);
 const inputButtonSchema = z.enum(["left", "right"]);
-const windowHandleSchema = z.number().int().positive();
 
 // Advertised to clients. Like the ui_* tools, it is deliberately permissive
 // (loose, unknown-typed fields); every rule, including rejecting unknown keys,
