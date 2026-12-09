@@ -920,4 +920,76 @@ public sealed class HostProtocolTests
         Assert.Equal(0, harness.Input.CallCount);
         Assert.Equal(1, harness.WindowMessenger.CallCount);
     }
+
+    // ---------- C-001 review follow-ups ----------
+
+    [Theory]
+    [InlineData(-1, 5)]
+    [InlineData(5, -1)]
+    [InlineData(-1, -1)]
+    [InlineData(int.MinValue, 0)]
+    public async Task S5_window_input_click_rejects_negative_coordinates(int x, int y)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle = 8, action = "click", x, y });
+
+        HostResponse.AssertValidationRejection(response);
+        Assert.Equal(0, harness.WindowMessenger.CallCount);
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(0, 7)]
+    public async Task S5_window_input_click_still_accepts_zero_coordinates(int x, int y)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle = 8, action = "click", x, y });
+
+        HostResponse.AssertCompleted(response);
+        Assert.Equal([(8L, (int?)x, (int?)y, MouseButton.Left, false)], harness.WindowMessenger.Clicks);
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(long.MinValue)]
+    public async Task N7_window_input_rejects_non_positive_handle_without_querying_the_messenger(long handle)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle, action = "type", text = "hi" });
+
+        HostResponse.AssertValidationRejection(response);
+        Assert.Empty(harness.WindowMessenger.ExistsQueries);
+        Assert.Equal(0, harness.WindowMessenger.CallCount);
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(long.MinValue)]
+    public async Task N7_capture_window_rejects_non_positive_handle_without_capturing(long handle)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "capture_window", handle });
+
+        HostResponse.AssertValidationRejection(response);
+        Assert.Empty(harness.WindowCapture.Requests);
+    }
+
+    [Fact]
+    public async Task N8_capture_window_maps_a_capability_exception_from_the_port_to_capability_unavailable()
+    {
+        HostHarness harness = new();
+        harness.WindowCapture.Factory = _ =>
+            throw new Transversals.GuestAgent.Semantics.SemanticCapabilityException("Window client area is empty.");
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "capture_window", handle = 5 });
+
+        HostResponse.AssertError(response, 0, "CAPABILITY_UNAVAILABLE");
+        Assert.Single(harness.WindowCapture.Requests);
+    }
 }

@@ -238,6 +238,8 @@ internal static class HostCommands
                 int? y = ReadOptionalInt32(command, "y", "window_input click");
                 if (x.HasValue != y.HasValue)
                     throw new SemanticProtocolException("window_input click: 'x' and 'y' must be given together or not at all.");
+                if (x < 0 || y < 0)
+                    throw new SemanticProtocolException("window_input click: 'x' and 'y' must be non-negative client coordinates.");
 
                 string? button = ReadOptionalString(command, "button")?.ToLowerInvariant();
                 MouseButton mouseButton = (button ?? "left") switch
@@ -269,8 +271,9 @@ internal static class HostCommands
     {
         if (!command.TryGetProperty("handle", out JsonElement value) ||
             value.ValueKind != JsonValueKind.Number ||
-            !value.TryGetInt64(out long handle))
-            throw new SemanticProtocolException($"{commandName}: 'handle' must be an integer.");
+            !value.TryGetInt64(out long handle) ||
+            handle <= 0)
+            throw new SemanticProtocolException($"{commandName}: 'handle' must be a positive integer.");
         return handle;
     }
 
@@ -354,10 +357,7 @@ internal static class HostCommands
 
             case "focus":
             {
-                if (!command.TryGetProperty("handle", out JsonElement value) ||
-                    value.ValueKind != JsonValueKind.Number ||
-                    !value.TryGetInt64(out long handle))
-                    throw new SemanticProtocolException("windows focus: 'handle' must be an integer.");
+                long handle = ReadRequiredHandle(command, "windows focus");
                 if (!windows.Focus(handle))
                     throw new SemanticNotFoundException($"windows focus: no window with handle {handle}.");
                 return new { completed = true };

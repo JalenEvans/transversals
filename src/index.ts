@@ -661,7 +661,8 @@ const SEMANTIC_COMMANDS_DESCRIPTION = [
   '- {"type":"find","locator","scope"?} - find one element.',
   '- {"type":"interact","ref","action"} - action is {"type":"invoke"|"focus"|"toggle"|"expand"|"collapse"|"scrollIntoView"|"close"|"minimize"|"maximize"|"restore"}, ' +
     '{"type":"value"|"select","value":"..."}, or {"type":"scroll","value":"up"|"down"|"left"|"right"|"pageup"|"pagedown"|"pageleft"|"pageright"}.',
-  "  The element must list the matching capability: scroll needs Scroll, scrollIntoView needs ScrollIntoView, close/minimize/maximize/restore need Window.",
+  "  The element must list the matching capability: scroll needs Scroll, scrollIntoView needs ScrollIntoView, close/minimize/maximize/restore need Window. " +
+    "minimize/maximize/restore may change the foreground window (Windows activates the target or the next window); close, scroll and scrollIntoView do not.",
   '- {"type":"assert","ref","assertion"} or {"type":"assert","locator","assertion","scope"?} - check one property now.',
   '- {"type":"wait","locator","assertion","timeoutMs"?,"pollIntervalMs"?,"scope"?} - poll until the assertion holds; timeoutMs default 10000 (0-120000), pollIntervalMs default 100 (1-10000).',
   'ref: a reference from a snapshot/find result, or "$last" (the element from the most recent find, assert or wait in this batch; after a snapshot, its root).',
@@ -823,6 +824,9 @@ const WINDOW_INPUT_DESCRIPTION =
   'Actions: "settext" replaces the control\'s text (WM_SETTEXT); "type" posts characters; "keys" posts a key chord; ' +
   '"click" without x/y sends BM_CLICK (left single click, for buttons), with x/y posts button messages at client-area pixel coordinates (see capture_window for mapping). ' +
   "Success means the messages were delivered, not that the app acted on them; verify with ui_find or capture_window. " +
+  "settext likewise reports delivery only: a control may reject or truncate text over its own length limit. " +
+  "Use settext for bulk text: type posts one message per character and can overflow the window's message queue. " +
+  "Windows that are not Unicode (ANSI) may show '?' for characters outside their code page. " +
   "Posted key chords do not change the keyboard modifier state, so shortcuts like ctrl+s may not work: prefer ui_interact invoke on the menu item. " +
   'For UI Automation-capable fields, prefer ui_interact with action {"type":"value","value":...}. ' +
   "Elevated (administrator) target windows reject the messages.";

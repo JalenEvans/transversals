@@ -3,12 +3,15 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
+using Transversals.GuestAgent.Semantics;
 
 namespace Transversals.GuestAgent.Host.Win32;
 
 /// <summary>
 /// Captures a window's client area with PrintWindow, so the window is never raised, focused, or required to be
-/// unobscured. Downscaled with HALFTONE StretchBlt and encoded as opaque PNG, like <see cref="WindowsScreenCapture"/>.
+/// unobscured. The whole root window is rendered (PW_RENDERFULLCONTENT) and the target's client rect is cropped out,
+/// which also works for child controls. Downscaled with HALFTONE StretchBlt and encoded as opaque PNG, like
+/// <see cref="WindowsScreenCapture"/>.
 /// </summary>
 public sealed class WindowsWindowCapture : IWindowCapture
 {
@@ -24,81 +27,117 @@ public sealed class WindowsWindowCapture : IWindowCapture
         int clientWidth = client.Right - client.Left;
         int clientHeight = client.Bottom - client.Top;
         if (clientWidth <= 0 || clientHeight <= 0)
-            throw new InvalidOperationException(
+            throw new SemanticCapabilityException(
                 $"Window {handle} has an empty client area ({clientWidth}x{clientHeight}); it may be minimized or hidden.");
 
-        BitmapSource bitmap = CaptureBitmap(hwnd, handle, clientWidth, clientHeight, maxLongEdge);
+        IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
+        if (root == IntPtr.Zero) root = hwnd;
+        if (!NativeMethods.GetWindowRect(root, out NativeMethods.RECT windowRect))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), $"GetWindowRect failed for window {root.ToInt64()}.");
+        // Both corners of the client area in screen space, so the crop and the root window rect share one
+        // coordinate space (GetClientRect alone is in the target's own, possibly differently scaled, units).
+        NativeMethods.POINT origin = default;
+        NativeMethods.POINT corner = new() { X = clientWidth, Y = clientHeight };
+        if (!NativeMethods.ClientToScreen(hwnd, ref origin) || !NativeMethods.ClientToScreen(hwnd, ref corner))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), $"ClientToScreen failed for window {handle}.");
+
+        int rootWidth = windowRect.Right - windowRect.Left;
+        int rootHeight = windowRect.Bottom - windowRect.Top;
+        if (rootWidth <= 0 || rootHeight <= 0)
+            throw new SemanticCapabilityException(
+                $"Window {handle}'s top-level window has an empty area ({rootWidth}x{rootHeight}); it may be minimized or hidden.");
+
+        int left = origin.X - windowRect.Left;
+        int top = origin.Y - windowRect.Top;
+        int cropWidth = corner.X - origin.X;
+        int cropHeight = corner.Y - origin.Y;
+        if (cropWidth < 0 || cropHeight < 0)
+            throw new SemanticCapabilityException(
+                $"Window {handle} uses a right-to-left mirrored layout, which capture_window does not support; use take_screenshot instead.");
+        if (cropWidth == 0 || cropHeight == 0)
+            throw new SemanticCapabilityException(
+                $"Window {handle} has an empty client area on screen ({cropWidth}x{cropHeight}); it may be minimized or hidden.");
+        // Clamping would return an image that no longer matches the reported client size, so refuse instead.
+        if (left < 0 || top < 0 || left + cropWidth > rootWidth || top + cropHeight > rootHeight)
+            throw new SemanticCapabilityException(
+                $"Window {handle} extends outside its top-level window; capture the top-level window instead.");
+
+        BitmapSource bitmap = CaptureBitmap(root, handle, rootWidth, rootHeight, left, top, cropWidth, cropHeight, maxLongEdge);
         return new WindowCaptureResult(WindowsScreenCapture.EncodeOpaquePng(bitmap), clientWidth, clientHeight);
     }
 
     /// <summary>
-    /// Renders the client area at full size with PrintWindow, then downscales into a second bitmap when needed.
-    /// All GDI handles are released before returning (the BitmapSource holds its own pixel copy).
+    /// Renders the root window with PrintWindow, then copies (or HALFTONE-downscales) the crop rect into a second
+    /// bitmap. All GDI handles are released before returning (the BitmapSource holds its own pixel copy).
     /// </summary>
-    private static BitmapSource CaptureBitmap(IntPtr hwnd, long handle, int clientWidth, int clientHeight, int maxLongEdge)
+    private static BitmapSource CaptureBitmap(
+        IntPtr root,
+        long handle,
+        int rootWidth,
+        int rootHeight,
+        int left,
+        int top,
+        int cropWidth,
+        int cropHeight,
+        int maxLongEdge)
     {
-        (int width, int height) = WindowsScreenCapture.FitLongEdge(clientWidth, clientHeight, maxLongEdge);
+        (int width, int height) = WindowsScreenCapture.FitLongEdge(cropWidth, cropHeight, maxLongEdge);
 
         IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
         if (screenDc == IntPtr.Zero)
             throw new InvalidOperationException("GetDC failed for the screen.");
         IntPtr fullDc = IntPtr.Zero;
         IntPtr fullBitmap = IntPtr.Zero;
-        IntPtr scaledDc = IntPtr.Zero;
-        IntPtr scaledBitmap = IntPtr.Zero;
+        IntPtr outDc = IntPtr.Zero;
+        IntPtr outBitmap = IntPtr.Zero;
+        IntPtr previousFull = IntPtr.Zero;
+        IntPtr previousOut = IntPtr.Zero;
         try
         {
             fullDc = NativeMethods.CreateCompatibleDC(screenDc);
             if (fullDc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateCompatibleDC failed.");
-            fullBitmap = NativeMethods.CreateCompatibleBitmap(screenDc, clientWidth, clientHeight);
+            fullBitmap = NativeMethods.CreateCompatibleBitmap(screenDc, rootWidth, rootHeight);
             if (fullBitmap == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateCompatibleBitmap failed.");
+            previousFull = NativeMethods.SelectObject(fullDc, fullBitmap);
 
-            IntPtr previousFull = NativeMethods.SelectObject(fullDc, fullBitmap);
-            try
+            if (!NativeMethods.PrintWindow(root, fullDc, NativeMethods.PW_RENDERFULLCONTENT))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"PrintWindow failed for window {handle}.");
+
+            outDc = NativeMethods.CreateCompatibleDC(screenDc);
+            if (outDc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateCompatibleDC failed.");
+            outBitmap = NativeMethods.CreateCompatibleBitmap(screenDc, width, height);
+            if (outBitmap == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateCompatibleBitmap failed.");
+            previousOut = NativeMethods.SelectObject(outDc, outBitmap);
+
+            bool copied;
+            if (width == cropWidth && height == cropHeight)
             {
-                if (!NativeMethods.PrintWindow(
-                        hwnd, fullDc, NativeMethods.PW_CLIENTONLY | NativeMethods.PW_RENDERFULLCONTENT))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), $"PrintWindow failed for window {handle}.");
-
-                if (width == clientWidth && height == clientHeight)
-                {
-                    NativeMethods.SelectObject(fullDc, previousFull);
-                    previousFull = IntPtr.Zero;
-                    return ToBitmapSource(fullBitmap);
-                }
-
-                scaledDc = NativeMethods.CreateCompatibleDC(screenDc);
-                if (scaledDc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateCompatibleDC failed.");
-                scaledBitmap = NativeMethods.CreateCompatibleBitmap(screenDc, width, height);
-                if (scaledBitmap == IntPtr.Zero)
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateCompatibleBitmap failed.");
-
-                IntPtr previousScaled = NativeMethods.SelectObject(scaledDc, scaledBitmap);
-                NativeMethods.SetStretchBltMode(scaledDc, NativeMethods.HALFTONE);
-                NativeMethods.SetBrushOrgEx(scaledDc, 0, 0, IntPtr.Zero);
-                bool copied = NativeMethods.StretchBlt(
-                    scaledDc, 0, 0, width, height, fullDc, 0, 0, clientWidth, clientHeight, NativeMethods.SRCCOPY);
-                int bltError = Marshal.GetLastWin32Error();
-                NativeMethods.SelectObject(scaledDc, previousScaled);
-                if (!copied) throw new Win32Exception(bltError, "Window image downscale (StretchBlt) failed.");
-
-                return ToBitmapSource(scaledBitmap);
+                copied = NativeMethods.BitBlt(outDc, 0, 0, width, height, fullDc, left, top, NativeMethods.SRCCOPY);
             }
-            finally
+            else
             {
-                if (previousFull != IntPtr.Zero) NativeMethods.SelectObject(fullDc, previousFull);
+                NativeMethods.SetStretchBltMode(outDc, NativeMethods.HALFTONE);
+                NativeMethods.SetBrushOrgEx(outDc, 0, 0, IntPtr.Zero);
+                copied = NativeMethods.StretchBlt(
+                    outDc, 0, 0, width, height, fullDc, left, top, cropWidth, cropHeight, NativeMethods.SRCCOPY);
             }
+            int bltError = Marshal.GetLastWin32Error();
+            NativeMethods.SelectObject(outDc, previousOut);
+            previousOut = IntPtr.Zero;
+            if (!copied) throw new Win32Exception(bltError, "Window image crop (BitBlt/StretchBlt) failed.");
+
+            return Imaging.CreateBitmapSourceFromHBitmap(
+                outBitmap, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
         }
         finally
         {
-            if (scaledBitmap != IntPtr.Zero) NativeMethods.DeleteObject(scaledBitmap);
-            if (scaledDc != IntPtr.Zero) NativeMethods.DeleteDC(scaledDc);
+            if (previousOut != IntPtr.Zero) NativeMethods.SelectObject(outDc, previousOut);
+            if (previousFull != IntPtr.Zero) NativeMethods.SelectObject(fullDc, previousFull);
+            if (outBitmap != IntPtr.Zero) NativeMethods.DeleteObject(outBitmap);
+            if (outDc != IntPtr.Zero) NativeMethods.DeleteDC(outDc);
             if (fullBitmap != IntPtr.Zero) NativeMethods.DeleteObject(fullBitmap);
             if (fullDc != IntPtr.Zero) NativeMethods.DeleteDC(fullDc);
             NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
         }
     }
-
-    private static BitmapSource ToBitmapSource(IntPtr bitmap) =>
-        Imaging.CreateBitmapSourceFromHBitmap(bitmap, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
 }
