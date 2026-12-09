@@ -9,7 +9,7 @@ Transversals is open source (MIT) and works only on Apple Silicon Macs with Para
 - Apple Silicon Mac
 - Parallels Desktop with `prlctl` (an edition that supports `prlctl`)
 - A **running** Windows 11 ARM VM with Parallels Tools and a user logged in to the Windows console
-- Mac folder sharing available to the VM. `setup` adds a temporary read-only share (`transversals-provision`) to copy the agent in, then removes it. If the guest can't see it, run `prlctl set <vm> --shf-host on`.
+- Mac folder sharing available to the VM. Ideally the VM shares your Mac home folder (Parallels: shared folders on, "Host defined sharing" set to "User home directory"). Then `setup` copies the agent through `\\Mac\Home` and doesn't touch the VM's sharing settings. Otherwise it briefly adds a temporary read-only share (`transversals-provision`) and removes it after the copy. Changing sharing on a running VM may disturb Parallels' mount of the Windows drive on the Mac. If the guest can't see the share, run `prlctl set <vm> --shf-host on`.
 - Claude Code and/or OpenCode
 
 The guest agent is self-contained (an exe plus four native DLLs), so the VM needs no .NET runtime. Node is bundled in the package.
@@ -37,7 +37,7 @@ The guest agent is self-contained (an exe plus four native DLLs), so the VM need
    ```
 
    `--vm` is optional only when you have exactly one VM. Setup:
-   - temporarily shares the agent with the VM and copies it (the exe, then the rest of the agent folder: four native DLLs) to `%LOCALAPPDATA%\transversals\agent` in the guest, then removes the share
+   - copies the agent (the exe, then the rest of the agent folder: four native DLLs) to `%LOCALAPPDATA%\transversals\agent` in the guest. If the VM shares your home folder, setup stages the agent in `~/Library/Caches/transversals/provision`, copies it from `\\Mac\Home\Library\Caches\transversals\provision`, and then deletes the staging folder. It makes no changes to VM sharing. Otherwise it adds the temporary `transversals-provision` share for the copy, removes it afterwards, and prints a note that it's reconfiguring VM sharing.
    - verifies the agent responds, and warns if its version differs from the host's (the bundled agent is stale)
    - saves the VM and agent path to the config file
    - creates the `transversals-baseline` snapshot if it doesn't exist
@@ -157,7 +157,10 @@ This unregisters from Claude Code and OpenCode, removes `%LOCALAPPDATA%\transver
 
 - **`AGENT_UNAVAILABLE`**: run `transversals doctor`. Usual causes: VM stopped, nobody logged in to Windows, Parallels Tools not running, or a missing/outdated agent (rerun `setup`).
 - **"installed guest agent is in use" during setup**: close MCP sessions using Transversals (or end `Transversals.GuestAgent.exe` in the guest with `Get-Process Transversals.GuestAgent | Stop-Process`), then rerun `setup`.
-- **Guest can't see the share during setup**: make sure Mac folder sharing is on (`prlctl set <vm> --shf-host on`). To clear a stale share: `prlctl set <vm> --shf-host-del transversals-provision`.
+- **Guest can't see the agent during setup**:
+  - Home-folder mode (`\\Mac\Home\...` in the error): make sure the VM still shares your Mac home folder and `\\Mac\Home` is reachable in the guest. `$HOME` must also be the home folder that Parallels shares. A leftover `~/Library/Caches/transversals/provision` is safe to delete.
+  - Temporary-share mode (`\\Mac\transversals-provision`): make sure Mac folder sharing is on (`prlctl set <vm> --shf-host on`). To clear a stale share: `prlctl set <vm> --shf-host-del transversals-provision`.
+  - From a source checkout, run `npm run guest:publish` first.
 - **"No video frame from the guest agent for 10 s" / "5 s" (`transversals stream`)**: the guest isn't producing frames. Check that Windows is logged in and run `transversals doctor`; if the agent is outdated, rerun `transversals setup`.
 - **Agent before 0.2.0 crashes immediately (exit 255; the Windows event log shows `wpfgfx_cor3.dll` with `0xc000001d`) after the VM was stopped abruptly**: its single-file extraction cache may be corrupt. Upgrade to 0.2.0+, which ships the native DLLs beside the exe and no longer extracts to `%TEMP%\.net`. For an old agent, delete `%TEMP%\.net\Transversals.GuestAgent\` in the guest (no agent running) and retry; leftover folders from old agents can be deleted.
 - **`SNAPSHOT_NOT_FOUND`**: run `transversals setup` to create `transversals-baseline`.

@@ -39,6 +39,15 @@ const CONFIG_DIR = `${HOME}/Library/Application Support/transversals`;
 const CONFIG_PATH = `${CONFIG_DIR}/config.json`;
 const GUEST_DIR = `${PACKAGE_ROOT}/dist/guest/win-arm64`;
 const SHARE_NAME = "transversals-provision";
+/** Host staging dir used when the VM shares the user's home folder (seen as \\Mac\Home in the guest). */
+const STAGING = `${HOME}/Library/Caches/transversals/provision`;
+const GUEST_STAGING_SOURCE = "\\\\Mac\\Home\\Library\\Caches\\transversals\\provision\\";
+/** What `npm run guest:publish` leaves in dist/guest/win-arm64 (exe plus native DLLs). */
+const GUEST_FILES: Record<string, string> = {
+  [`${GUEST_DIR}/Transversals.GuestAgent.exe`]: "MZ-agent",
+  [`${GUEST_DIR}/PresentationNative_cor3.dll`]: "MZ-wpf",
+  [`${GUEST_DIR}/wpfgfx_cor3.dll`]: "MZ-gfx",
+};
 const GUEST_AGENT_PATH =
   "C:\\Users\\tester\\AppData\\Local\\transversals\\agent\\Transversals.GuestAgent.exe";
 const OWNED_SNAPSHOT_ID = "7f7cc42d-7e68-4de1-aee8-eea2d9b09038";
@@ -110,8 +119,51 @@ function snapshotListJson(entries: ReadonlyArray<{ id: string; name: string }>):
   return entries.length === 0 ? "{}\n" : `{\n${body}\n}\n`;
 }
 
+/** Mirrors real `prlctl list -i -j <vm>` output: a one-element array with the VM's settings. */
+function vmInfoJson(sharing: { enabled: boolean; mode: string }): string {
+  return `${JSON.stringify(
+    [
+      {
+        ID: `{${VM_ID}}`,
+        Name: VM_NAME,
+        Description: "",
+        Type: "VM",
+        State: "running",
+        OS: "win-11",
+        Template: "no",
+        Uptime: "3600",
+        "Home path": `${HOME}/Parallels/${VM_NAME}.pvm/config.pvs`,
+        "Guest Tools": { state: "installed", version: "26.1.0-57288" },
+        "Host Shared Folders": { enabled: sharing.enabled },
+        "Host defined sharing": sharing.mode,
+        "Shared Profile": { enabled: false },
+        "Shared Applications": { enabled: true },
+      },
+    ],
+    null,
+    4,
+  )}\n`;
+}
+
+/**
+ * `prlctl list -i -j <vm>` behaviour. "home": host sharing on with "User home directory";
+ * "off": host sharing disabled (mode string still present); "other-mode": sharing on with "All disks".
+ */
+type VmInfoOption = "home" | "off" | "other-mode" | { stdout: string } | { reject: Error };
+
+function vmInfoResponse(vmInfo: VmInfoOption): { stdout: string } | { reject: Error } {
+  if (vmInfo === "home") return { stdout: vmInfoJson({ enabled: true, mode: "User home directory" }) };
+  if (vmInfo === "off") return { stdout: vmInfoJson({ enabled: false, mode: "User home directory" }) };
+  if (vmInfo === "other-mode") return { stdout: vmInfoJson({ enabled: true, mode: "All disks" }) };
+  return vmInfo;
+}
+
 type PrlctlOptions = {
   vms?: VmEntry[];
+  /** Behaviour of `prlctl list -i -j <vm>`; defaults to "off" (setup uses the temporary-share fallback). */
+  vmInfo?: VmInfoOption;
+  /** Called when the guest copy runs, before it answers (lets tests inspect host state at that moment). */
+  onCopy?: () => void;
   snapshots?: Array<{ id: string; name: string }>;
   /** When false, `prlctl snapshot` "succeeds" but the snapshot never appears in later lists. */
   snapshotPersists?: boolean;
@@ -158,6 +210,11 @@ function createFakePrlctl(options: PrlctlOptions = {}, log: string[] = []) {
       if (index >= 0) snapshots.splice(index, 1);
       return { stdout: "", stderr: "" };
     }
+    if (verb === "list" && args.includes("-i")) {
+      const info = vmInfoResponse(options.vmInfo ?? "off");
+      if ("reject" in info) throw info.reject;
+      return { stdout: info.stdout, stderr: "" };
+    }
     if (verb === "list") return { stdout: vmListJson(vms), stderr: "" };
     if (verb === "status") {
       const vm = vms.find(({ uuid }) => uuid === args[1]);
@@ -172,6 +229,7 @@ function createFakePrlctl(options: PrlctlOptions = {}, log: string[] = []) {
       return { stdout: "Creating the snapshot...\nThe snapshot has been successfully created.\n", stderr: "" };
     }
     if (isPowerShellCopy(args)) {
+      options.onCopy?.();
       if ("reject" in copy) throw copy.reject;
       return { stdout: copy.stdout, stderr: "" };
     }
@@ -202,8 +260,20 @@ function enoent(path: string): Error {
   });
 }
 
-function createFakeFs(initial: Record<string, string> = {}, log: string[] = []) {
+type FakeFsOptions = {
+  /** copyDir rejects with this error (after logging the attempt). */
+  copyDirReject?: Error;
+  /** removePath(STAGING) rejects once a copyDir has already run (i.e. the post-copy cleanup fails). */
+  failStagingCleanup?: boolean;
+};
+
+function createFakeFs(
+  initial: Record<string, string> = {},
+  log: string[] = [],
+  fsOptions: FakeFsOptions = {},
+) {
   const files = new Map<string, string>(Object.entries(initial));
+  let copied = false;
   const readFile = vi.fn(async (path: string) => {
     const content = files.get(path);
     if (content === undefined) throw enoent(path);
@@ -216,11 +286,23 @@ function createFakeFs(initial: Record<string, string> = {}, log: string[] = []) 
   const mkdir = vi.fn(async (_path: string, _options?: { recursive?: boolean }) => undefined);
   const removePath = vi.fn(async (path: string) => {
     log.push(`rm ${path}`);
+    if (fsOptions.failStagingCleanup && copied && path === STAGING) {
+      throw Object.assign(new Error(`EACCES: permission denied, rmdir '${path}'`), { code: "EACCES" });
+    }
     for (const key of [...files.keys()]) {
       if (key === path || key.startsWith(`${path}/`)) files.delete(key);
     }
   });
-  return { files, readFile, writeFile, mkdir, removePath };
+  /** Recursive copy: merges src's files into dst (does NOT clear dst first). */
+  const copyDir = vi.fn(async (src: string, dst: string) => {
+    log.push(`cp ${src} ${dst}`);
+    copied = true;
+    if (fsOptions.copyDirReject) throw fsOptions.copyDirReject;
+    for (const [key, content] of [...files.entries()]) {
+      if (key.startsWith(`${src}/`)) files.set(`${dst}/${key.slice(src.length + 1)}`, content);
+    }
+  });
+  return { files, readFile, writeFile, mkdir, removePath, copyDir };
 }
 
 /**
@@ -252,9 +334,10 @@ function harness(
     agent?: ReturnType<typeof createFakeGuestAgent>;
     /** What the interactive prompt answers; defaults to "" (non-interactive). */
     answer?: string;
+    fs?: FakeFsOptions;
   } = {},
 ) {
-  /** Ordered log of side effects across runCommand, writeFile and removePath. */
+  /** Ordered log of side effects across runCommand, writeFile, removePath and copyDir. */
   const events: string[] = [];
   const fs = createFakeFs(
     {
@@ -262,8 +345,20 @@ function harness(
       ...options.files,
     },
     events,
+    options.fs,
   );
-  const prlctl = createFakePrlctl(options.prlctl, events);
+  /** Files under STAGING at the moment the guest copy ran (undefined if it never ran). */
+  let stagedAtCopy: string[] | undefined;
+  const prlctl = createFakePrlctl(
+    {
+      ...options.prlctl,
+      onCopy: () => {
+        stagedAtCopy = [...fs.files.keys()].filter((key) => key.startsWith(`${STAGING}/`)).sort();
+        options.prlctl?.onCopy?.();
+      },
+    },
+    events,
+  );
   const agent = options.agent ?? agentReporting(PACKAGE_VERSION);
   const out: string[] = [];
   const err: string[] = [];
@@ -284,6 +379,7 @@ function harness(
     serveCommand: [...SERVE_COMMAND],
     prompt,
     removePath: fs.removePath,
+    copyDir: fs.copyDir,
   };
   return {
     deps,
@@ -293,6 +389,7 @@ function harness(
     startServer,
     prompt,
     events,
+    stagedAtCopy: () => stagedAtCopy,
     run: (...argv: string[]) => runCli(argv, deps),
     stdout: () => out.join(""),
     stderr: () => err.join(""),
@@ -312,6 +409,32 @@ const isShareAdd = (args: string[]) => args[0] === "set" && args.includes("--shf
 const isShareDel = (args: string[]) => args[0] === "set" && args.includes("--shf-host-del");
 const isSnapshotCreate = (args: string[]) => args[0] === "snapshot";
 const isSnapshotList = (args: string[]) => args[0] === "snapshot-list";
+const isVmInfo = (args: string[]) => args[0] === "list" && args.includes("-i");
+const isShareCall = (args: string[]) => isShareAdd(args) || isShareDel(args);
+
+type SetupMode = "home" | "fallback";
+
+/** A harness whose VM shares the user's home folder, with a built agent directory on the host. */
+function homeHarness(options: Parameters<typeof harness>[0] = {}) {
+  return harness({
+    ...options,
+    files: { ...GUEST_FILES, ...options.files },
+    prlctl: { vmInfo: "home", ...options.prlctl },
+  });
+}
+
+function harnessFor(mode: SetupMode, options: Parameters<typeof harness>[0] = {}) {
+  return mode === "home" ? homeHarness(options) : harness(options);
+}
+
+/** Index in the ordered event log of the first event matching `predicate` (after `from`). */
+function eventIndex(events: readonly string[], predicate: (event: string) => boolean, from = 0): number {
+  const index = events.slice(from).findIndex(predicate);
+  return index < 0 ? -1 : index + from;
+}
+const isCopyEvent = (event: string) => event.startsWith("prlctl exec") && /powershell/i.test(event);
+const isStagingRm = (event: string) => event === `rm ${STAGING}`;
+const isStagingCp = (event: string) => event === `cp ${GUEST_DIR} ${STAGING}`;
 
 // ---------------------------------------------------------------------------
 // C5a-1 / C5a-2 config file and `transversals config`
@@ -481,6 +604,7 @@ function expectNothingChanged(h: ReturnType<typeof harness>): void {
   expect(calls.filter((args) => MUTATING_PRLCTL.has(args[0]!))).toEqual([]);
   expect(calls.filter((args) => args[0] === "exec")).toEqual([]);
   expect(h.fs.writeFile).not.toHaveBeenCalled();
+  expect(h.fs.copyDir).not.toHaveBeenCalled();
 }
 
 describe("C5a-4 setup VM resolution", () => {
@@ -573,9 +697,9 @@ describe("C5a-4 setup VM resolution", () => {
 });
 
 // ---------------------------------------------------------------------------
-// C5a-5 provisioning sequence
+// C5a-5 provisioning sequence — fallback path (the VM does not share the user's home folder)
 
-describe("C5a-5 setup provisioning", () => {
+describe("C5a-5 setup provisioning (fallback: temporary share)", () => {
   it("adds a read-only share, copies via PowerShell, then removes the share, in that order", async () => {
     const h = harness();
 
@@ -603,6 +727,7 @@ describe("C5a-5 setup provisioning", () => {
     expect(delIndex).toBeGreaterThan(copyIndex);
     expect(calls.filter(isShareAdd)).toHaveLength(1);
     expect(calls.filter(isShareDel)).toHaveLength(1);
+    expect(h.fs.copyDir).not.toHaveBeenCalled();
   });
 
   it("copies the agent from the share into %LOCALAPPDATA%\\transversals\\agent as the current user", async () => {
@@ -620,6 +745,7 @@ describe("C5a-5 setup provisioning", () => {
     expect(script).toContain("Transversals.GuestAgent.exe");
     expect(script).toContain("LOCALAPPDATA");
     expect(script).toContain("transversals\\agent");
+    expect(h.fs.copyDir).not.toHaveBeenCalled();
   });
 
   it("removes the share even when the guest copy fails, then exits non-zero without saving", async () => {
@@ -635,14 +761,161 @@ describe("C5a-5 setup provisioning", () => {
     expect(calls.filter(isShareDel)).toEqual([["set", VM_ID, "--shf-host-del", SHARE_NAME]]);
     expect(calls.filter(isSnapshotCreate)).toEqual([]);
     expect(h.fs.writeFile).not.toHaveBeenCalled();
+    expect(h.fs.copyDir).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HS R1: the VM shares the user's home folder, so setup stages the agent there instead of
+// adding/removing a share (each live share edit makes Parallels re-apply the VM's config).
+
+describe("HS-R1 setup provisions through the home share when the VM shares the user's home", () => {
+  it("T1 reads the VM's sharing settings, stages the agent, copies, cleans up, and never edits shares", async () => {
+    const h = homeHarness();
+
+    const code = await h.run("setup", "--vm", VM_NAME);
+
+    expect(code).toBe(0);
+    const calls = h.prlctl.calls();
+    expect(calls.filter(isVmInfo)).toEqual([["list", "-i", "-j", VM_ID]]);
+    expect(indexOfCall(calls, isVmInfo)).toBeLessThan(indexOfCall(calls, isPowerShellCopy));
+    expect(calls.filter(isShareCall)).toEqual([]);
+    expect(h.fs.copyDir).toHaveBeenCalledTimes(1);
+    expect(h.fs.copyDir).toHaveBeenCalledWith(GUEST_DIR, STAGING);
+
+    // Order: clear staging -> copyDir -> guest copy -> remove staging.
+    const ev = h.events;
+    const clear = eventIndex(ev, isStagingRm);
+    const cp = eventIndex(ev, isStagingCp);
+    const exec = eventIndex(ev, isCopyEvent);
+    const cleanup = eventIndex(ev, isStagingRm, exec + 1);
+    expect(clear, `events: ${ev.join(" | ")}`).toBeGreaterThanOrEqual(0);
+    expect(cp).toBeGreaterThan(clear);
+    expect(exec).toBeGreaterThan(cp);
+    expect(cleanup).toBeGreaterThan(exec);
+    expect([...h.fs.files.keys()].filter((key) => key.startsWith(`${STAGING}/`))).toEqual([]);
+    expect(h.savedConfig()).toEqual(COMPLETE_CONFIG);
+  });
+
+  it("T2 the guest script reads from \\\\Mac\\Home\\Library\\Caches\\transversals\\provision\\, not the temporary share", async () => {
+    const script = await guestCopyScript("home");
+
+    expect(script).toContain(GUEST_STAGING_SOURCE);
+    expect(script).not.toContain(`\\\\Mac\\${SHARE_NAME}`);
+  });
+
+  it("T3 replaces a previous staging: stale files are gone by the time the guest copy runs", async () => {
+    const h = homeHarness({ files: { [`${STAGING}/stale-old.dll`]: "old" } });
+
+    const code = await h.run("setup", "--vm", VM_NAME);
+
+    expect(code).toBe(0);
+    expect(h.stagedAtCopy()).toEqual(
+      Object.keys(GUEST_FILES)
+        .map((key) => `${STAGING}/${key.slice(GUEST_DIR.length + 1)}`)
+        .sort(),
+    );
+  });
+
+  it("T4 removes the staging dir when the guest copy fails, then exits non-zero without saving", async () => {
+    const h = homeHarness({
+      prlctl: { copy: { reject: Object.assign(new Error("Command failed: prlctl exec"), { code: 1 }) } },
+    });
+
+    const code = await h.run("setup", "--vm", VM_NAME);
+
+    expect(code).not.toBe(0);
+    const exec = eventIndex(h.events, isCopyEvent);
+    expect(exec).toBeGreaterThanOrEqual(0);
+    expect(eventIndex(h.events, isStagingRm, exec + 1)).toBeGreaterThan(exec);
+    expect(h.prlctl.calls().filter(isShareCall)).toEqual([]);
+    expect(h.prlctl.calls().filter(isSnapshotCreate)).toEqual([]);
+    expect(h.fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it("T5 a failed staging cleanup is only a warning: setup still succeeds and saves config", async () => {
+    const h = homeHarness({ fs: { failStagingCleanup: true } });
+
+    const code = await h.run("setup", "--vm", VM_NAME);
+
+    expect(code).toBe(0);
+    const exec = eventIndex(h.events, isCopyEvent);
+    expect(eventIndex(h.events, isStagingRm, exec + 1)).toBeGreaterThan(exec);
+    expect(h.stderr()).toMatch(/warning/i);
+    expect(h.stderr()).toContain(STAGING);
+    expect(h.savedConfig()).toEqual(COMPLETE_CONFIG);
+  });
+
+  it("T7 a failed staging copy fails setup clearly: no guest copy, no share edits, leftover staging removed", async () => {
+    const h = homeHarness({
+      fs: {
+        copyDirReject: Object.assign(new Error(`ENOSPC: no space left on device, copyfile '${STAGING}'`), {
+          code: "ENOSPC",
+        }),
+      },
+    });
+
+    const code = await h.run("setup", "--vm", VM_NAME);
+
+    expect(code).not.toBe(0);
+    expect(h.stderr()).toContain(STAGING);
+    expect(h.stderr()).toMatch(/no space left on device/);
+    const calls = h.prlctl.calls();
+    expect(calls.filter(isPowerShellCopy)).toEqual([]);
+    expect(calls.filter(isShareCall)).toEqual([]);
+    expect(calls.filter(isSnapshotCreate)).toEqual([]);
+    const cp = eventIndex(h.events, isStagingCp);
+    expect(cp).toBeGreaterThanOrEqual(0);
+    expect(eventIndex(h.events, isStagingRm, cp + 1)).toBeGreaterThan(cp);
+    expect(h.fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it("T9 does not print the sharing-reconfiguration note", async () => {
+    const h = homeHarness();
+
+    await h.run("setup", "--vm", VM_NAME);
+
+    expect(h.output()).not.toMatch(/briefly reconfigures/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HS R2: anything other than "home sharing on, User home directory" keeps the temporary share.
+
+describe("HS-R2 setup falls back to the temporary share", () => {
+  it.each([
+    ["host sharing is off", "off"],
+    ["host sharing uses another mode (All disks)", "other-mode"],
+    [
+      "`prlctl list -i -j` fails",
+      { reject: Object.assign(new Error("Command failed: prlctl list -i -j"), { stderr: "Failed to get VM config." }) },
+    ],
+    ["`prlctl list -i -j` is unparseable", { stdout: "Failed to get VM config\n" }],
+    ["`prlctl list -i -j` returns an empty array", { stdout: "[]\n" }],
+  ] as const)("T8 when %s: share add -> copy -> share remove, no staging, with a note", async (_label, vmInfo) => {
+    const h = harness({ files: GUEST_FILES, prlctl: { vmInfo: vmInfo as VmInfoOption } });
+
+    const code = await h.run("setup", "--vm", VM_NAME);
+
+    expect(code).toBe(0);
+    const calls = h.prlctl.calls();
+    expect(calls.filter(isVmInfo)).toEqual([["list", "-i", "-j", VM_ID]]);
+    const addIndex = indexOfCall(calls, isShareAdd);
+    const copyIndex = indexOfCall(calls, isPowerShellCopy);
+    const delIndex = indexOfCall(calls, isShareDel);
+    expect(addIndex).toBeGreaterThanOrEqual(0);
+    expect(copyIndex).toBeGreaterThan(addIndex);
+    expect(delIndex).toBeGreaterThan(copyIndex);
+    expect(h.fs.copyDir).not.toHaveBeenCalled();
+    expect(h.stdout()).toMatch(/briefly reconfigures/i);
   });
 });
 
 // ---------------------------------------------------------------------------
 // C-4 ND1–ND3 the agent's native DLLs ship beside the exe, so setup copies the share directory
 
-async function guestCopyScript(): Promise<string> {
-  const h = harness();
+async function guestCopyScript(mode: SetupMode = "fallback"): Promise<string> {
+  const h = harnessFor(mode);
   await h.run("setup", "--vm", VM_NAME);
   const copy = h.prlctl.calls().find(isPowerShellCopy);
   expect(copy, "setup ran no guest copy").toBeDefined();
@@ -650,9 +923,9 @@ async function guestCopyScript(): Promise<string> {
   return copy!.slice(4).join(" ");
 }
 
-describe("C-4 setup copies the whole agent directory, exe first", () => {
+describe.each(["fallback", "home"] as const)("C-4 setup copies the whole agent directory, exe first (%s)", (mode) => {
   it("ND1 copies the share directory's other files, after the exe", async () => {
-    const script = await guestCopyScript();
+    const script = await guestCopyScript(mode);
 
     // The exe copy: the first copy operation, still from the exe on the share.
     const exeCopy = script.search(/Copy-Item[^;]*\$src/i);
@@ -668,7 +941,7 @@ describe("C-4 setup copies the whole agent directory, exe first", () => {
   });
 
   it("ND1 maps failures copying the other files to the same markers", async () => {
-    const script = await guestCopyScript();
+    const script = await guestCopyScript(mode);
     const directoryCopy = script.search(/Get-ChildItem|\bgci\b|\\\*/i);
     expect(directoryCopy).toBeGreaterThanOrEqual(0);
 
@@ -678,7 +951,7 @@ describe("C-4 setup copies the whole agent directory, exe first", () => {
   });
 
   it("ND1 still prints only the resolved exe path, last", async () => {
-    const script = await guestCopyScript();
+    const script = await guestCopyScript(mode);
 
     const outputs = [...script.matchAll(/WriteLine\(|Write-Output|Write-Host|\becho\b/gi)].map((match) => match.index!);
     const plain = outputs.filter((index) => !script.slice(index, index + 80).includes("TRANSVERSALS_ERROR"));
@@ -690,11 +963,13 @@ describe("C-4 setup copies the whole agent directory, exe first", () => {
   });
 
   it("ND1 avoids double quotes and cmd metacharacters (| & < > ^)", async () => {
-    const script = await guestCopyScript();
+    const script = await guestCopyScript(mode);
 
     expect(script).not.toMatch(/["|&<>^]/);
   });
+});
 
+describe("C-4 saved agent path", () => {
   it("ND2 still saves the installed exe path as agentExecutable", async () => {
     const h = harness();
 
@@ -706,27 +981,54 @@ describe("C-4 setup copies the whole agent directory, exe first", () => {
   });
 });
 
-describe("ND3 guest copy markers map to their messages", () => {
-  const withStdoutOnFailure = (stdout: string) => ({
-    reject: Object.assign(new Error("Command failed: prlctl exec"), { code: 3, stdout, stderr: "" }),
-  });
+const withStdoutOnFailure = (stdout: string) => ({
+  reject: Object.assign(new Error("Command failed: prlctl exec"), { code: 3, stdout, stderr: "" }),
+});
 
+/** The provisioning source was cleaned up after the guest copy: share removed (fallback) or staging removed (home). */
+function expectProvisioningCleanedUp(h: ReturnType<typeof harness>, mode: SetupMode): void {
+  const calls = h.prlctl.calls();
+  if (mode === "fallback") {
+    expect(indexOfCall(calls, isShareDel)).toBeGreaterThan(indexOfCall(calls, isPowerShellCopy));
+  } else {
+    expect(calls.filter(isShareCall)).toEqual([]);
+    const exec = eventIndex(h.events, isCopyEvent);
+    expect(exec).toBeGreaterThanOrEqual(0);
+    expect(eventIndex(h.events, isStagingRm, exec + 1)).toBeGreaterThan(exec);
+  }
+}
+
+describe.each([
+  ["fallback", /npm run guest:publish/],
+  ["home", /\\\\Mac\\Home/],
+] as const)("ND3 guest copy markers map to their messages (%s)", (mode, sourceMissing) => {
   it.each([
-    ["source-missing", { stdout: "TRANSVERSALS_ERROR source-missing\r\n" }, /npm run guest:publish/],
+    ["source-missing", { stdout: "TRANSVERSALS_ERROR source-missing\r\n" }, sourceMissing],
     ["destination-locked", { stdout: "TRANSVERSALS_ERROR destination-locked\r\n" }, /in use and could not be replaced/],
     ["copy-failed", { stdout: "TRANSVERSALS_ERROR copy-failed disk full\r\n" }, /Copying the guest agent failed: disk full/],
     ["destination-locked (non-zero exit)", withStdoutOnFailure("TRANSVERSALS_ERROR destination-locked\r\n"), /in use and could not be replaced/],
-  ] as const)("%s fails setup with its message, removes the share and saves nothing", async (_label, copy, message) => {
-    const h = harness({ prlctl: { copy } });
+  ] as const)("%s fails setup with its message, cleans up and saves nothing", async (_label, copy, message) => {
+    const h = harnessFor(mode, { prlctl: { copy } });
 
     const code = await h.run("setup", "--vm", VM_NAME);
 
     expect(code).not.toBe(0);
     expect(h.stderr()).toMatch(message);
-    const calls = h.prlctl.calls();
-    expect(indexOfCall(calls, isShareDel)).toBeGreaterThan(indexOfCall(calls, isPowerShellCopy));
-    expect(calls.filter(isSnapshotCreate)).toEqual([]);
+    expectProvisioningCleanedUp(h, mode);
+    expect(h.prlctl.calls().filter(isSnapshotCreate)).toEqual([]);
     expect(h.fs.writeFile).not.toHaveBeenCalled();
+  });
+});
+
+describe("HS-R3 home-share error messages", () => {
+  it("T10 source-missing names \\\\Mac\\Home, not the temporary share", async () => {
+    const h = homeHarness({ prlctl: { copy: { stdout: "TRANSVERSALS_ERROR source-missing\r\n" } } });
+
+    const code = await h.run("setup", "--vm", VM_NAME);
+
+    expect(code).not.toBe(0);
+    expect(h.stderr()).toContain("\\\\Mac\\Home");
+    expect(h.stderr()).not.toContain(SHARE_NAME);
   });
 });
 
