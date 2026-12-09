@@ -74,6 +74,8 @@ export type PrlctlRequest =
     }
   /** `prlctl list -a -j`: every registered VM, as JSON. */
   | { operation: "list-all" }
+  /** `prlctl list -i -j <vm>`: one VM's settings (including host sharing), as JSON. */
+  | { operation: "vm-info"; vmId: string }
   /** Adds a host folder shared into the guest as `\\Mac\<shareName>`. */
   | {
       operation: "share-add";
@@ -236,6 +238,9 @@ export function buildPrlctlCommand(request: PrlctlRequest): Command {
     return { executable: "prlctl", args: ["list", "-a", "-j"] };
   }
   const vmId = requireCanonicalUuid(request.vmId, "vmId");
+  if (request.operation === "vm-info") {
+    return { executable: "prlctl", args: ["list", "-i", "-j", vmId] };
+  }
   if (request.operation === "share-add") {
     if (!request.hostPath.startsWith("/")) {
       throw new OperatorError("INVALID_IDENTIFIER", "hostPath must be absolute");

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -55,6 +55,8 @@ export type CliDeps = {
   prompt: (question: string) => Promise<string>;
   /** Removes a file or directory recursively; succeeds when it is already gone. */
   removePath: (path: string) => Promise<void>;
+  /** Recursively copies directory `src` into `dst` (creating it). */
+  copyDir: (src: string, dst: string) => Promise<void>;
   /** Binary output for `stream` (process.stdout); a closed consumer surfaces as an "error" event. */
   streamOut: StreamSink;
   /** Subscribes to SIGINT/SIGTERM; returns the unsubscribe function. */
@@ -62,6 +64,12 @@ export type CliDeps = {
 };
 
 const SHARE_NAME = "transversals-provision";
+/** Guest view of the temporary share (fallback provisioning). */
+const SHARE_GUEST_SOURCE = `\\\\Mac\\${SHARE_NAME}\\`;
+/** Staging dir under the host home, relative to it (home-share provisioning). */
+const STAGING_SEGMENTS = ["Library", "Caches", "transversals", "provision"] as const;
+/** Guest view of the staging dir when the VM shares the user's home folder as \\Mac\Home. */
+const HOME_GUEST_SOURCE = `\\\\Mac\\Home\\${STAGING_SEGMENTS.join("\\")}\\`;
 const SERVER_NAME = "transversals";
 const CLAUDE_TIMEOUT_MS = 60_000;
 const CLIENTS = ["claude", "opencode"] as const;
@@ -118,10 +126,11 @@ Options:
 // Each copy's catch block: access denied or a sharing/lock violation means the destination is in use.
 const GUEST_COPY_CATCH =
   "catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; if ($e -is [System.UnauthorizedAccessException] -or $e.HResult -eq -2147024864 -or $e.HResult -eq -2147024863) { [Console]::Out.WriteLine('TRANSVERSALS_ERROR destination-locked') } else { [Console]::Out.WriteLine('TRANSVERSALS_ERROR copy-failed ' + $e.Message) }; exit 3 }";
-const GUEST_COPY_SCRIPT = [
+/** `sourceDir` is a guest UNC directory ending in a backslash; it must not contain single quotes. */
+const guestCopyScript = (sourceDir: string): string => [
   "$ErrorActionPreference = 'Stop'",
-  `$srcDir = '\\\\Mac\\${SHARE_NAME}\\'`,
-  `$src = '\\\\Mac\\${SHARE_NAME}\\${AGENT_EXE}'`,
+  `$srcDir = '${sourceDir}'`,
+  `$src = '${sourceDir}${AGENT_EXE}'`,
   "$tries = 0",
   "while (-not (Test-Path -LiteralPath $src) -and $tries -lt 15) { Start-Sleep -Seconds 1; $tries++ }",
   "if (-not (Test-Path -LiteralPath $src)) { [Console]::Out.WriteLine('TRANSVERSALS_ERROR source-missing'); exit 2 }",
@@ -433,8 +442,34 @@ function parseSetupArgs(args: readonly string[]): { vm?: string; register: boole
   return vm === undefined ? { register } : { vm, register };
 }
 
+/** How setup exposes the agent directory to the guest. */
+type ProvisionMode = "home" | "share";
+
+/**
+ * True when the VM shares the user's home folder (seen as \\Mac\Home in the guest), read from
+ * `prlctl list -i -j <vm>`. Any failure or unexpected output means false (use the temporary share).
+ */
+async function vmSharesUserHome(deps: CliDeps, vmId: string): Promise<boolean> {
+  try {
+    const parsed: unknown = JSON.parse(await prlctl(deps, { operation: "vm-info", vmId }));
+    if (!Array.isArray(parsed) || parsed.length !== 1) return false;
+    const info: unknown = parsed[0];
+    if (typeof info !== "object" || info === null) return false;
+    const fields = info as Record<string, unknown>;
+    const hostShared = fields["Host Shared Folders"];
+    return (
+      typeof hostShared === "object" &&
+      hostShared !== null &&
+      (hostShared as { enabled?: unknown }).enabled === true &&
+      fields["Host defined sharing"] === "User home directory"
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Copies the agent into the guest and returns the guest path it printed. */
-async function copyAgentToGuest(deps: CliDeps, vmId: string): Promise<string> {
+async function copyAgentToGuest(deps: CliDeps, vmId: string, mode: ProvisionMode): Promise<string> {
   let stdout: string;
   try {
     stdout = await prlctl(
@@ -442,7 +477,7 @@ async function copyAgentToGuest(deps: CliDeps, vmId: string): Promise<string> {
       {
         operation: "exec",
         vmId,
-        command: powershell(GUEST_COPY_SCRIPT),
+        command: powershell(guestCopyScript(mode === "home" ? HOME_GUEST_SOURCE : SHARE_GUEST_SOURCE)),
       },
       COPY_TIMEOUT_MS,
     );
@@ -452,12 +487,12 @@ async function copyAgentToGuest(deps: CliDeps, vmId: string): Promise<string> {
       typeof cause === "object" && cause !== null
         ? (cause as { stdout?: unknown }).stdout
         : undefined;
-    throw copyFailure(typeof causeStdout === "string" ? causeStdout : "", error, vmId);
+    throw copyFailure(typeof causeStdout === "string" ? causeStdout : "", error, vmId, mode);
   }
 
   const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
   if (lines.some((line) => line.startsWith("TRANSVERSALS_ERROR"))) {
-    throw copyFailure(stdout, undefined, vmId);
+    throw copyFailure(stdout, undefined, vmId, mode);
   }
   const path = lines.at(-1);
   if (path === undefined || !/^[A-Za-z]:\\.+\\Transversals\.GuestAgent\.exe$/i.test(path)) {
@@ -468,11 +503,16 @@ async function copyAgentToGuest(deps: CliDeps, vmId: string): Promise<string> {
   return path;
 }
 
-function copyFailure(output: string, error: unknown, vmId: string): CliError {
+function copyFailure(output: string, error: unknown, vmId: string, mode: ProvisionMode): CliError {
   const marker = output
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line.startsWith("TRANSVERSALS_ERROR"));
+  if (marker?.startsWith("TRANSVERSALS_ERROR source-missing") && mode === "home") {
+    return new CliError(
+      `The guest could not see ${HOME_GUEST_SOURCE}${AGENT_EXE}. Make sure the VM still shares your Mac home folder (\\\\Mac\\Home) and that $HOME is the same home folder the VM shares, then rerun setup. If you are running from a source checkout, build the agent with \`npm run guest:publish\`.`,
+    );
+  }
   if (marker?.startsWith("TRANSVERSALS_ERROR source-missing")) {
     return new CliError(
       `The guest could not see \\\\Mac\\${SHARE_NAME}\\${AGENT_EXE}. Build the agent with \`npm run guest:publish\` and make sure Mac folder sharing is on (\`prlctl set ${vmId} --shf-host on\`).`,
@@ -531,6 +571,70 @@ async function ensureOwnedSnapshot(deps: CliDeps, vmId: string): Promise<number>
   return 0;
 }
 
+/** Removes the staging dir; a failure is only a warning. */
+async function removeStaging(deps: CliDeps, staging: string): Promise<void> {
+  try {
+    await deps.removePath(staging);
+  } catch (error) {
+    deps.stderr(`Warning: could not remove the staging folder ${staging}: ${describeError(error)}. Delete it manually.\n`);
+  }
+}
+
+/**
+ * The VM already shares the user's home folder: stage the agent under it and copy from
+ * \\Mac\Home, so the VM's sharing config is never edited.
+ */
+async function provisionThroughHomeShare(deps: CliDeps, vmId: string, hostPath: string): Promise<string> {
+  const staging = join(deps.homedir, ...STAGING_SEGMENTS);
+  try {
+    try {
+      await deps.removePath(staging);
+      await deps.copyDir(hostPath, staging);
+    } catch (error) {
+      throw new CliError(
+        `Could not stage the guest agent in ${staging}: ${describeError(error)}. If you are running from a source checkout, build the agent with \`npm run guest:publish\`.`,
+      );
+    }
+    deps.stdout("Copying the guest agent into the VM...\n");
+    return await copyAgentToGuest(deps, vmId, "home");
+  } finally {
+    await removeStaging(deps, staging);
+  }
+}
+
+/** Fallback: add a temporary read-only share for the agent directory, copy, then remove it. */
+async function provisionThroughTemporaryShare(deps: CliDeps, vmId: string, hostPath: string): Promise<string> {
+  deps.stdout(
+    "This VM does not share your Mac home folder (or its sharing settings could not be read), so setup briefly reconfigures VM sharing to add a temporary share.\n",
+  );
+  try {
+    await prlctl(deps, {
+      operation: "share-add",
+      vmId,
+      shareName: SHARE_NAME,
+      hostPath,
+      readOnly: true,
+    });
+  } catch (error) {
+    throw new CliError(
+      `Could not share ${hostPath} with the VM: ${describeError(error)}. If a stale share exists, remove it with \`prlctl set ${vmId} --shf-host-del ${SHARE_NAME}\`.`,
+    );
+  }
+
+  try {
+    deps.stdout("Copying the guest agent into the VM...\n");
+    return await copyAgentToGuest(deps, vmId, "share");
+  } finally {
+    try {
+      await prlctl(deps, { operation: "share-remove", vmId, shareName: SHARE_NAME });
+    } catch (error) {
+      deps.stderr(
+        `Warning: could not remove the temporary share: ${describeError(error)}. Remove it with \`prlctl set ${vmId} --shf-host-del ${SHARE_NAME}\`.\n`,
+      );
+    }
+  }
+}
+
 async function commandSetup(args: readonly string[], deps: CliDeps): Promise<number> {
   const options = parseSetupArgs(args);
   const vm = resolveVm(await listVms(deps), options.vm);
@@ -542,33 +646,9 @@ async function commandSetup(args: readonly string[], deps: CliDeps): Promise<num
   deps.stdout(`Using VM "${vm.name}" (${vm.uuid}).\n`);
 
   const hostPath = join(deps.packageRoot, "dist", "guest", "win-arm64");
-  try {
-    await prlctl(deps, {
-      operation: "share-add",
-      vmId: vm.uuid,
-      shareName: SHARE_NAME,
-      hostPath,
-      readOnly: true,
-    });
-  } catch (error) {
-    throw new CliError(
-      `Could not share ${hostPath} with the VM: ${describeError(error)}. If a stale share exists, remove it with \`prlctl set ${vm.uuid} --shf-host-del ${SHARE_NAME}\`.`,
-    );
-  }
-
-  let agentExecutable: string;
-  try {
-    deps.stdout("Copying the guest agent into the VM...\n");
-    agentExecutable = await copyAgentToGuest(deps, vm.uuid);
-  } finally {
-    try {
-      await prlctl(deps, { operation: "share-remove", vmId: vm.uuid, shareName: SHARE_NAME });
-    } catch (error) {
-      deps.stderr(
-        `Warning: could not remove the temporary share: ${describeError(error)}. Remove it with \`prlctl set ${vm.uuid} --shf-host-del ${SHARE_NAME}\`.\n`,
-      );
-    }
-  }
+  const agentExecutable = (await vmSharesUserHome(deps, vm.uuid))
+    ? await provisionThroughHomeShare(deps, vm.uuid, hostPath)
+    : await provisionThroughTemporaryShare(deps, vm.uuid, hostPath);
   deps.stdout(`Installed ${agentExecutable}\n`);
 
   let version: string;
@@ -1275,6 +1355,7 @@ export function createProcessDeps(): CliDeps {
         : [process.execPath, join(packageRoot, "dist", "cli.js"), "serve"],
     prompt: terminalPrompt,
     removePath: (path) => rm(path, { recursive: true, force: true }),
+    copyDir: (src, dst) => cp(src, dst, { recursive: true }),
     streamOut: process.stdout,
     onSignal: (handler) => {
       const listener = (signal: NodeJS.Signals) => handler(signal as "SIGINT" | "SIGTERM");
