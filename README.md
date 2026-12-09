@@ -2,7 +2,7 @@
 
 Transversals is a general-purpose MCP server that lets [OpenCode](https://opencode.ai) and Claude Code drive **your own Parallels Windows 11 ARM VM** (a "transversal" across Parallels). It runs PowerShell, takes screenshots, sends keyboard/mouse input, manages windows, and reads and operates the Windows UI through UI Automation.
 
-Transversals is open source (MIT) and works only on Apple Silicon Macs with Parallels Windows 11 ARM VMs. The installer is an unsigned `.pkg` that you build with `npm run pkg` (see [Development](#development)).
+Transversals is open source (MIT) and works only on Apple Silicon Macs with Parallels Windows 11 ARM VMs. The installer is an unsigned `.pkg` attached to each [GitHub Release](https://github.com/JalenEvans/transversals/releases); you can also build it yourself with `npm run pkg` (see [Development](#development)).
 
 ## Requirements
 
@@ -16,13 +16,19 @@ The guest agent is self-contained (an exe plus four native DLLs), so the VM need
 
 ## Install
 
-1. Install the package:
+1. Download the `.pkg` from the [Releases page](https://github.com/JalenEvans/transversals/releases), or with the GitHub CLI:
 
    ```sh
-   sudo installer -pkg transversals-<version>.pkg -target /
+   gh release download v<version> -R JalenEvans/transversals -p '*.pkg' -D ~/Downloads
    ```
 
-   The package is unsigned, so Gatekeeper blocks a downloaded copy on double-click. Install it with the command above, or remove the quarantine flag first (`xattr -d com.apple.quarantine transversals-<version>.pkg`) and then double-click it. A package you built yourself isn't quarantined.
+   Then install it (`installer` only installs a local file; it doesn't download anything):
+
+   ```sh
+   sudo installer -pkg ~/Downloads/transversals-<version>.pkg -target /
+   ```
+
+   The package is unsigned, so Gatekeeper blocks a downloaded copy on double-click. Install it with the command above, or remove the quarantine flag first (`xattr -d com.apple.quarantine ~/Downloads/transversals-<version>.pkg`) and then double-click it. A package you built yourself isn't quarantined.
 
 2. Run setup with the VM running and logged in:
 
@@ -130,7 +136,7 @@ transversals config set agentExecutable '<guest path to Transversals.GuestAgent.
 
 ## Upgrading
 
-1. Install the new `.pkg`.
+1. Download and install the new `.pkg` (see [Install](#install)).
 2. Make sure no old agent is running. Setup reports "in use" otherwise. Close MCP sessions; note that the OpenCode service keeps an MCP `serve` alive, so you may also need to stop the agent in the guest: `Get-Process Transversals.GuestAgent | Stop-Process`.
 3. Rerun `transversals setup`.
 4. Refresh the baseline snapshot: the existing `transversals-baseline` is left unchanged and still holds the **old agent**, so `vm_restore` would bring it back. Delete the snapshot (Parallels Snapshot Manager, or `prlctl snapshot-delete <vm> --id <snapshot-id>`) and rerun `setup`. Setup warns about this, and `transversals doctor` flags a stale agent.
