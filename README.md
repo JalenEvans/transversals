@@ -84,7 +84,7 @@ y = screen.top  + py * screen.height / imageHeight   (rounded to integers)
 
 **Truncation.** `run_powershell` output is capped, with the `stdoutTruncated` / `stderrTruncated` flags above. `ui_snapshot` is bounded by depth, node count, and response size; a truncated snapshot includes truncation metadata (e.g. `reasons`, `includedNodes`, `omittedNodesAtLeast`, `truncatedFields`).
 
-**Semantic locators** match on `role`, `name`, `text`, `value`, and `ancestor`/`descendant`/`sibling` context, with optional `fuzzy` and zero-based `index`. No match returns `NOT_FOUND`. An ambiguous match returns `AMBIGUOUS_MATCH` with a few candidates instead of guessing. References are valid only for the current snapshot; `ref: "$last"` reuses the latest reference within a batch.
+**Semantic locators** match on `role`, `name`, `text`, `value`, and `ancestor`/`descendant`/`sibling` context, with optional `fuzzy` and zero-based `index`. No match returns `NOT_FOUND`. An ambiguous match returns `AMBIGUOUS_MATCH` with a few candidates instead of guessing; locator-ambiguity candidates include the `processId` and `windowHandle` of their top-level window when known. To target one of several windows of the same app, set `scope.windowHandle` to a handle from `list_windows` (or a candidate's `windowHandle`). Scope filters (`processId`, `windowHandle`, `windowName`) must all match, a handle that matches no window returns `NOT_FOUND`, and unknown scope keys return `INVALID_REQUEST`. References are valid only for the current snapshot; `ref: "$last"` reuses the latest reference within a batch.
 
 ## Live stream
 
@@ -141,7 +141,7 @@ transversals config set agentExecutable '<guest path to Transversals.GuestAgent.
 3. Rerun `transversals setup`.
 4. Refresh the baseline snapshot: the existing `transversals-baseline` is left unchanged and still holds the **old agent**, so `vm_restore` would bring it back. Delete the snapshot (Parallels Snapshot Manager, or `prlctl snapshot-delete <vm> --id <snapshot-id>`) and rerun `setup`. Setup warns about this, and `transversals doctor` flags a stale agent.
 
-`capture_window`, `window_input`, and the new `ui_interact` actions need the updated guest agent. When building from source, run `npm run guest:publish` before `transversals setup`. Non-ASCII text (e.g. accented characters, emoji) sent to the guest also arrives intact only with the updated agent.
+`capture_window`, `window_input`, the new `ui_interact` actions, and `scope.windowHandle` need the updated guest agent (an older agent ignores `windowHandle` and searches all windows). When building from source, run `npm run guest:publish` before `transversals setup`. Non-ASCII text (e.g. accented characters, emoji) sent to the guest also arrives intact only with the updated agent.
 
 `transversals stream` needs the guest agent from the same version. Against an older agent, a stream trips the 10 s first-frame watchdog and prints a hint.
 
