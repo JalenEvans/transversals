@@ -101,9 +101,32 @@ export type SemanticErrorDetails = {
   candidates: SemanticCandidateSummary[];
 };
 
+export type SemanticScrollDirection =
+  | "up"
+  | "down"
+  | "left"
+  | "right"
+  | "pageup"
+  | "pagedown"
+  | "pageleft"
+  | "pageright";
+
 export type SemanticAction =
-  | { type: "invoke" | "focus" | "toggle" | "expand" | "collapse" }
-  | { type: "value" | "select"; value: string };
+  | {
+      type:
+        | "invoke"
+        | "focus"
+        | "toggle"
+        | "expand"
+        | "collapse"
+        | "scrollIntoView"
+        | "close"
+        | "minimize"
+        | "maximize"
+        | "restore";
+    }
+  | { type: "value" | "select"; value: string }
+  | { type: "scroll"; value: SemanticScrollDirection };
 
 export type SemanticCommand =
   | { type: "snapshot"; scope?: SemanticScope }

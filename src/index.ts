@@ -16,6 +16,7 @@ import {
   type SemanticCommand,
   type SemanticLocator,
   type SemanticScope,
+  type SemanticScrollDirection,
   type SpawnImplementation,
 } from "./semantic-agent-client.js";
 
@@ -30,6 +31,7 @@ export type {
   SemanticLocator,
   SemanticNode,
   SemanticScope,
+  SemanticScrollDirection,
   SemanticSnapshotTruncation,
 } from "./semantic-agent-client.js";
 
@@ -45,6 +47,16 @@ const INPUT_TEXT_MAX_LENGTH = 16_384;
 const INPUT_KEYS_MAX_LENGTH = 64;
 const CAPTURE_MIN_LONG_EDGE = 320;
 const CAPTURE_MAX_LONG_EDGE = 3_840;
+const SCROLL_DIRECTIONS = [
+  "up",
+  "down",
+  "left",
+  "right",
+  "pageup",
+  "pagedown",
+  "pageleft",
+  "pageright",
+] as const satisfies readonly SemanticScrollDirection[];
 /** The only snapshot transversals owns and will ever switch to. */
 export const OWNED_SNAPSHOT_NAME = "transversals-baseline";
 const RESTORE_READINESS_INTERVAL_MS = 2_000;
@@ -518,18 +530,35 @@ const semanticAssertionSchema = z
 const semanticActionSchema = z.discriminatedUnion(
   "type",
   [
-    z.object({ type: z.enum(["invoke", "focus", "toggle", "expand", "collapse"]) }).strict(),
+    z
+      .object({
+        type: z.enum([
+          "invoke",
+          "focus",
+          "toggle",
+          "expand",
+          "collapse",
+          "scrollIntoView",
+          "close",
+          "minimize",
+          "maximize",
+          "restore",
+        ]),
+      })
+      .strict(),
     z
       .object({
         type: z.enum(["value", "select"]),
         value: z.string().max(16_384),
       })
       .strict(),
+    z.object({ type: z.literal("scroll"), value: z.enum(SCROLL_DIRECTIONS) }).strict(),
   ],
   {
     error: (issue) =>
       issue.code === "invalid_union"
-        ? "action.type must be one of: invoke, focus, toggle, expand, collapse (no other fields), or value, select (with value)"
+        ? "action.type must be one of: invoke, focus, toggle, expand, collapse, scrollIntoView, close, minimize, maximize, restore (no other fields), " +
+          `value, select (with value), or scroll (with value: ${SCROLL_DIRECTIONS.join(", ")})`
         : undefined,
   },
 );
@@ -630,14 +659,16 @@ const SEMANTIC_COMMANDS_DESCRIPTION = [
   "Required. 1-50 commands run in order; the batch stops at the first failure. Each command is an object with a type:",
   '- {"type":"snapshot","scope"?} - UI tree of all top-level windows, or only those matching scope.',
   '- {"type":"find","locator","scope"?} - find one element.',
-  '- {"type":"interact","ref","action"} - action is {"type":"invoke"|"focus"|"toggle"|"expand"|"collapse"} or {"type":"value"|"select","value":"..."}.',
+  '- {"type":"interact","ref","action"} - action is {"type":"invoke"|"focus"|"toggle"|"expand"|"collapse"|"scrollIntoView"|"close"|"minimize"|"maximize"|"restore"}, ' +
+    '{"type":"value"|"select","value":"..."}, or {"type":"scroll","value":"up"|"down"|"left"|"right"|"pageup"|"pagedown"|"pageleft"|"pageright"}.',
+  "  The element must list the matching capability: scroll needs Scroll, scrollIntoView needs ScrollIntoView, close/minimize/maximize/restore need Window.",
   '- {"type":"assert","ref","assertion"} or {"type":"assert","locator","assertion","scope"?} - check one property now.',
   '- {"type":"wait","locator","assertion","timeoutMs"?,"pollIntervalMs"?,"scope"?} - poll until the assertion holds; timeoutMs default 10000 (0-120000), pollIntervalMs default 100 (1-10000).',
   'ref: a reference from a snapshot/find result, or "$last" (the element from the most recent find, assert or wait in this batch; after a snapshot, its root).',
   "locator: at least one of automationId, role, name, text, value, ancestor, descendant, sibling (nested locators); optional fuzzy, index.",
   "scope (all optional): processId, windowName, windowLocator, maxDepth default 12 (0-64), maxNodes default 1000 (1-10000).",
   'assertion: {"property", plus at least one of "equals", "notEquals", "contains" (strings) or "exists" (boolean: value is non-empty)}.',
-  "property: Role, Name, AutomationId, ClassName, ProcessId, WindowHandle, IsEnabled, IsOffscreen, HasKeyboardFocus, Value, Text, Capabilities (comma-joined). Names and comparisons ignore case; booleans compare as True/False.",
+  "property: Role, Name, AutomationId, ClassName, ProcessId, WindowHandle, IsEnabled, IsOffscreen, HasKeyboardFocus, Value, Text, Capabilities (comma-joined, e.g. Invoke, Value, Toggle, Select, Expand, Focus, Scroll, ScrollIntoView, Window). Names and comparisons ignore case; booleans compare as True/False.",
   'Example: [{"type":"find","locator":{"role":"Button","name":"Stop"}},{"type":"interact","ref":"$last","action":{"type":"invoke"}}]',
 ].join("\n");
 
