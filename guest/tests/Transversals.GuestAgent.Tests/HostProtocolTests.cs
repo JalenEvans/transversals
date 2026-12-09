@@ -597,4 +597,327 @@ public sealed class HostProtocolTests
         Assert.Empty(harness.Process.Requests);
         Assert.Empty(harness.Input.TypedTexts);
     }
+
+    // ---------- C-001 focus-free window capture ----------
+
+    [Fact]
+    public async Task T1_capture_window_defaults_to_1568_and_returns_image_with_client_size()
+    {
+        HostHarness harness = new();
+        byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 5, 5];
+        harness.WindowCapture.Factory = _ => new CapturedImage(800, 600, png);
+        harness.WindowCapture.ClientWidth = 1024;
+        harness.WindowCapture.ClientHeight = 768;
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "capture_window", handle = 4_294_967_297 });
+
+        JsonElement result = HostResponse.SingleOkResult(response);
+        Assert.Equal([(4_294_967_297L, 1568)], harness.WindowCapture.Requests);
+        Assert.Equal("image/png", result.GetProperty("mimeType").GetString());
+        Assert.Equal(800, result.GetProperty("width").GetInt32());
+        Assert.Equal(600, result.GetProperty("height").GetInt32());
+        Assert.Equal(1024, result.GetProperty("client").GetProperty("width").GetInt32());
+        Assert.Equal(768, result.GetProperty("client").GetProperty("height").GetInt32());
+        Assert.Equal(png, Convert.FromBase64String(result.GetProperty("data").GetString()!));
+    }
+
+    [Theory]
+    [InlineData(320)]
+    [InlineData(1280)]
+    [InlineData(3840)]
+    public async Task T2_capture_window_passes_valid_max_long_edge(int maxLongEdge)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "capture_window", handle = 5, maxLongEdge });
+
+        HostResponse.SingleOkResult(response);
+        Assert.Equal([(5L, maxLongEdge)], harness.WindowCapture.Requests);
+    }
+
+    [Theory]
+    [InlineData(319)]
+    [InlineData(3841)]
+    [InlineData(0)]
+    public async Task T2_capture_window_rejects_out_of_range_max_long_edge_without_capturing(int maxLongEdge)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "capture_window", handle = 5, maxLongEdge });
+
+        HostResponse.AssertValidationRejection(response);
+        Assert.Empty(harness.WindowCapture.Requests);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"capture_window"}""")]
+    [InlineData("""{"type":"capture_window","handle":"12"}""")]
+    [InlineData("""{"type":"capture_window","handle":1.5}""")]
+    [InlineData("""{"type":"capture_window","handle":null}""")]
+    public async Task T3_capture_window_rejects_missing_or_non_integer_handle(string command)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendAsync($$"""{"id":"cw","commands":[{{command}}]}""");
+
+        HostResponse.AssertValidationRejection(response);
+        Assert.Empty(harness.WindowCapture.Requests);
+    }
+
+    [Fact]
+    public async Task T4_capture_window_returns_not_found_when_handle_is_not_a_window()
+    {
+        HostHarness harness = new();
+        harness.WindowCapture.HandleIsWindow = false;
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "capture_window", handle = 99 });
+
+        HostResponse.AssertError(response, 0, "NOT_FOUND");
+        Assert.Equal([(99L, 1568)], harness.WindowCapture.Requests);
+    }
+
+    [Fact]
+    public async Task T5_capture_window_halves_max_long_edge_until_result_fits_the_byte_budget()
+    {
+        const int budget = 64 * 1024;
+        HostHarness harness = new(responseByteBudget: budget);
+        harness.WindowCapture.Factory = edge => new CapturedImage(edge, edge / 2, Enumerable.Repeat((byte)7, edge * 40).ToArray());
+
+        string raw = await harness.SendRawAsync("""{"id":"cw","commands":[{"type":"capture_window","handle":7}]}""");
+
+        using JsonDocument response = JsonDocument.Parse(raw);
+        JsonElement result = HostResponse.SingleOkResult(response);
+        Assert.Equal([(7L, 1568), (7L, 784)], harness.WindowCapture.Requests);
+        Assert.Equal(784, result.GetProperty("width").GetInt32());
+        Assert.True(Encoding.UTF8.GetByteCount(raw) <= budget);
+    }
+
+    [Fact]
+    public async Task T5_capture_window_fails_with_backend_failure_when_even_the_320_floor_exceeds_the_budget()
+    {
+        HostHarness harness = new(responseByteBudget: 64 * 1024);
+        harness.WindowCapture.Factory = edge => new CapturedImage(edge, edge / 2, new byte[100_000]);
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "capture_window", handle = 7 });
+
+        HostResponse.AssertError(response, 0, "BACKEND_FAILURE");
+        List<int> edges = harness.WindowCapture.Requests.Select(request => request.MaxLongEdge).ToList();
+        Assert.True(edges.Count >= 2, $"Expected downscale retries, got [{string.Join(", ", edges)}]");
+        Assert.Equal(1568, edges[0]);
+        Assert.Equal(320, edges[^1]);
+    }
+
+    [Fact]
+    public async Task T7_capture_window_is_focus_free()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "capture_window", handle = 5 });
+
+        HostResponse.SingleOkResult(response);
+        Assert.Empty(harness.Windows.FocusRequests);
+        Assert.Equal(0, harness.Input.CallCount);
+        Assert.Empty(harness.Screen.Requests);
+    }
+
+    // ---------- C-001 focus-free window_input ----------
+
+    [Fact]
+    public async Task T8_window_input_settext_sets_text_on_the_handle_including_empty()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument first = await harness.SendCommandsAsync(new { type = "window_input", handle = 4_294_967_297, action = "settext", text = "hello" });
+        using JsonDocument second = await harness.SendCommandsAsync(new { type = "window_input", handle = 4_294_967_297, action = "settext", text = "" });
+
+        HostResponse.AssertCompleted(first);
+        HostResponse.AssertCompleted(second);
+        Assert.Equal([(4_294_967_297L, "hello"), (4_294_967_297L, "")], harness.WindowMessenger.SetTexts);
+    }
+
+    [Fact]
+    public async Task T8_window_input_settext_accepts_16384_chars_and_rejects_more()
+    {
+        HostHarness harness = new();
+        string max = new('x', 16_384);
+
+        using JsonDocument ok = await harness.SendCommandsAsync(new { type = "window_input", handle = 1, action = "settext", text = max });
+        using JsonDocument tooLong = await harness.SendCommandsAsync(new { type = "window_input", handle = 1, action = "settext", text = max + "x" });
+
+        HostResponse.AssertCompleted(ok);
+        HostResponse.AssertValidationRejection(tooLong);
+        Assert.Equal([(1L, max)], harness.WindowMessenger.SetTexts);
+    }
+
+    [Fact]
+    public async Task T9_window_input_type_sends_text_to_the_handle()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle = 12, action = "type", text = "abc" });
+
+        HostResponse.AssertCompleted(response);
+        Assert.Equal([(12L, "abc")], harness.WindowMessenger.TypedTexts);
+    }
+
+    [Fact]
+    public async Task T9_window_input_type_rejects_empty_text_and_over_limit()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument empty = await harness.SendCommandsAsync(new { type = "window_input", handle = 12, action = "type", text = "" });
+        using JsonDocument missing = await harness.SendCommandsAsync(new { type = "window_input", handle = 12, action = "type" });
+        using JsonDocument tooLong = await harness.SendCommandsAsync(new { type = "window_input", handle = 12, action = "type", text = new string('x', 16_385) });
+
+        HostResponse.AssertValidationRejection(empty);
+        HostResponse.AssertValidationRejection(missing);
+        HostResponse.AssertValidationRejection(tooLong);
+        Assert.Equal(0, harness.WindowMessenger.CallCount);
+    }
+
+    [Fact]
+    public async Task T10_window_input_keys_splits_trims_and_lowercases_the_chord()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle = 3, action = "keys", keys = " Ctrl + SHIFT+s " });
+
+        HostResponse.AssertCompleted(response);
+        (long handle, IReadOnlyList<string> keys) = Assert.Single(harness.WindowMessenger.Chords);
+        Assert.Equal(3L, handle);
+        Assert.Equal(["ctrl", "shift", "s"], keys);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ctrl+bogus")]
+    [InlineData("ctrl++a")]
+    [InlineData("ctrl+shift+alt+win+tab+enter+a")]
+    public async Task T10_window_input_keys_rejects_invalid_chords(string keys)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle = 3, action = "keys", keys });
+
+        HostResponse.AssertValidationRejection(response);
+        Assert.Empty(harness.WindowMessenger.Chords);
+    }
+
+    [Fact]
+    public async Task T10_window_input_keys_accepts_a_six_key_chord()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle = 3, action = "keys", keys = "ctrl+shift+alt+win+tab+enter" });
+
+        HostResponse.AssertCompleted(response);
+        Assert.Equal(6, Assert.Single(harness.WindowMessenger.Chords).Keys.Count);
+    }
+
+    [Fact]
+    public async Task T11_window_input_click_without_coordinates_is_a_left_single_click()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle = 8, action = "click" });
+
+        HostResponse.AssertCompleted(response);
+        Assert.Equal([(8L, (int?)null, (int?)null, MouseButton.Left, false)], harness.WindowMessenger.Clicks);
+    }
+
+    [Fact]
+    public async Task T11_window_input_click_with_coordinates_passes_button_and_double()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument defaults = await harness.SendCommandsAsync(new { type = "window_input", handle = 8, action = "click", x = 10, y = 20 });
+        using JsonDocument right = await harness.SendCommandsAsync(new { type = "window_input", handle = 8, action = "click", x = 1, y = 2, button = "right", @double = true });
+
+        HostResponse.AssertCompleted(defaults);
+        HostResponse.AssertCompleted(right);
+        Assert.Equal(
+            [(8L, (int?)10, (int?)20, MouseButton.Left, false), (8L, (int?)1, (int?)2, MouseButton.Right, true)],
+            harness.WindowMessenger.Clicks);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"window_input","handle":8,"action":"click","x":5}""")]
+    [InlineData("""{"type":"window_input","handle":8,"action":"click","y":5}""")]
+    [InlineData("""{"type":"window_input","handle":8,"action":"click","button":"right"}""")]
+    [InlineData("""{"type":"window_input","handle":8,"action":"click","double":true}""")]
+    [InlineData("""{"type":"window_input","handle":8,"action":"click","x":1,"y":2,"button":"middle"}""")]
+    public async Task T11_window_input_click_rejects_invalid_argument_combinations(string command)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendAsync($$"""{"id":"wi","commands":[{{command}}]}""");
+
+        HostResponse.AssertValidationRejection(response);
+        Assert.Empty(harness.WindowMessenger.Clicks);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"window_input","action":"type","text":"hi"}""")]
+    [InlineData("""{"type":"window_input","handle":"12","action":"type","text":"hi"}""")]
+    [InlineData("""{"type":"window_input","handle":1.5,"action":"type","text":"hi"}""")]
+    public async Task T12_window_input_rejects_missing_or_non_integer_handle(string command)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendAsync($$"""{"id":"wi","commands":[{{command}}]}""");
+
+        HostResponse.AssertValidationRejection(response);
+        Assert.Equal(0, harness.WindowMessenger.CallCount);
+    }
+
+    [Fact]
+    public async Task T12_window_input_unknown_action_is_rejected_naming_the_expected_actions()
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendCommandsAsync(new { type = "window_input", handle = 8, action = "drag" });
+
+        HostResponse.AssertValidationRejection(response);
+        string message = response.RootElement.GetProperty("error").GetProperty("message").GetString()!;
+        foreach (string action in new[] { "settext", "type", "keys", "click" })
+        {
+            Assert.Contains(action, message);
+        }
+
+        Assert.Equal(0, harness.WindowMessenger.CallCount);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"window_input","handle":77,"action":"settext","text":"x"}""")]
+    [InlineData("""{"type":"window_input","handle":77,"action":"type","text":"x"}""")]
+    [InlineData("""{"type":"window_input","handle":77,"action":"keys","keys":"ctrl+a"}""")]
+    [InlineData("""{"type":"window_input","handle":77,"action":"click"}""")]
+    public async Task T12_window_input_returns_not_found_when_window_does_not_exist(string command)
+    {
+        HostHarness harness = new();
+        harness.WindowMessenger.WindowExists = false;
+
+        using JsonDocument response = await harness.SendAsync($$"""{"id":"wi","commands":[{{command}}]}""");
+
+        HostResponse.AssertError(response, 0, "NOT_FOUND");
+        Assert.Equal([77L], harness.WindowMessenger.ExistsQueries);
+        Assert.Equal(0, harness.WindowMessenger.CallCount);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"window_input","handle":9,"action":"settext","text":"x"}""")]
+    [InlineData("""{"type":"window_input","handle":9,"action":"type","text":"x"}""")]
+    [InlineData("""{"type":"window_input","handle":9,"action":"keys","keys":"ctrl+a"}""")]
+    [InlineData("""{"type":"window_input","handle":9,"action":"click","x":1,"y":2}""")]
+    public async Task T12_window_input_is_focus_free(string command)
+    {
+        HostHarness harness = new();
+
+        using JsonDocument response = await harness.SendAsync($$"""{"id":"wi","commands":[{{command}}]}""");
+
+        HostResponse.AssertCompleted(response);
+        Assert.Empty(harness.Windows.FocusRequests);
+        Assert.Equal(0, harness.Input.CallCount);
+        Assert.Equal(1, harness.WindowMessenger.CallCount);
+    }
 }

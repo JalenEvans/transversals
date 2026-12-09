@@ -5,4 +5,6 @@ public sealed record GuestHostPorts(
     IProcessRunner Process,
     IScreenCapture Screen,
     IInputSender Input,
-    IWindowManager Windows);
+    IWindowManager Windows,
+    IWindowCapture WindowCapture,
+    IWindowMessenger WindowMessenger);

@@ -7,20 +7,11 @@ namespace Transversals.GuestAgent.Host.Win32;
 /// <summary>Synthesizes keyboard and mouse input with SendInput.</summary>
 public sealed class WindowsInputSender : IInputSender
 {
-    private const ushort VK_RETURN = 0x0D;
-    private const ushort VK_TAB = 0x09;
+    private const ushort VK_RETURN = VirtualKeyMap.VK_RETURN;
+    private const ushort VK_TAB = VirtualKeyMap.VK_TAB;
     private static readonly TimeSpan ChordEventDelay = TimeSpan.FromMilliseconds(30);
 
-    private static readonly IReadOnlyDictionary<string, ushort> VirtualKeys = BuildKeyMap();
-
-    // Keys that need KEYEVENTF_EXTENDEDKEY to avoid being read as their numpad twins.
-    private static readonly HashSet<ushort> ExtendedKeys =
-    [
-        0x21, 0x22, 0x23, 0x24, // pageup, pagedown, end, home
-        0x25, 0x26, 0x27, 0x28, // left, up, right, down
-        0x2D, 0x2E,             // insert, delete
-        0x5B,                   // left win
-    ];
+    private static readonly IReadOnlyDictionary<string, ushort> VirtualKeys = VirtualKeyMap.Keys;
 
     public bool IsKnownKey(string key) => VirtualKeys.ContainsKey(key);
 
@@ -133,7 +124,7 @@ public sealed class WindowsInputSender : IInputSender
         Send(inputs);
     }
 
-    private static uint ExtendedFlag(ushort vk) => ExtendedKeys.Contains(vk) ? KEYEVENTF_EXTENDEDKEY : 0;
+    private static uint ExtendedFlag(ushort vk) => VirtualKeyMap.IsExtended(vk) ? KEYEVENTF_EXTENDEDKEY : 0;
 
     private static void AddVirtualKeyPress(List<INPUT> inputs, ushort vk)
     {
@@ -162,38 +153,5 @@ public sealed class WindowsInputSender : IInputSender
             throw new Win32Exception(
                 Marshal.GetLastWin32Error(),
                 $"SendInput delivered {sent} of {array.Length} events (blocked by UIPI or a secure desktop?).");
-    }
-
-    private static Dictionary<string, ushort> BuildKeyMap()
-    {
-        Dictionary<string, ushort> map = new(StringComparer.Ordinal)
-        {
-            ["ctrl"] = 0x11,
-            ["shift"] = 0x10,
-            ["alt"] = 0x12,
-            ["win"] = 0x5B,
-            ["enter"] = VK_RETURN,
-            ["tab"] = VK_TAB,
-            ["esc"] = 0x1B,
-            ["space"] = 0x20,
-            ["backspace"] = 0x08,
-            ["delete"] = 0x2E,
-            ["insert"] = 0x2D,
-            ["home"] = 0x24,
-            ["end"] = 0x23,
-            ["pageup"] = 0x21,
-            ["pagedown"] = 0x22,
-            ["left"] = 0x25,
-            ["up"] = 0x26,
-            ["right"] = 0x27,
-            ["down"] = 0x28,
-        };
-        for (char letter = 'a'; letter <= 'z'; letter++)
-            map[letter.ToString()] = (ushort)('A' + (letter - 'a'));
-        for (char digit = '0'; digit <= '9'; digit++)
-            map[digit.ToString()] = digit;
-        for (int function = 1; function <= 24; function++)
-            map[$"f{function}"] = (ushort)(0x70 + function - 1);
-        return map;
     }
 }

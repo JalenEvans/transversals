@@ -75,7 +75,9 @@ internal static class Program
             new WindowsProcessRunner(),
             new WindowsScreenCapture(),
             new WindowsInputSender(),
-            new WindowsWindowManager());
+            new WindowsWindowManager(),
+            new WindowsWindowCapture(),
+            new WindowsWindowMessenger());
         NdjsonProtocolHandler protocol = new(
             new SemanticSession(new WindowsUiaBackend(), new SystemSemanticClock()),
             ports);
