@@ -108,15 +108,10 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 {
                     if (action.Value is null) throw new SemanticProtocolException("Value actions require a value.");
                     ValuePattern valuePattern = Pattern<ValuePattern>(element, ValuePattern.Pattern, "Value");
-                    try
-                    {
-                        valuePattern.SetValue(action.Value);
-                    }
-                    catch (TimeoutException) when (ValueApplied(valuePattern, action.Value))
-                    {
-                        // Some providers (e.g. DevExpress edits) apply the write but never acknowledge it,
-                        // so UIA times out afterwards. If the value is in place, the action succeeded.
-                    }
+                    SetValueTolerant(
+                        () => valuePattern.SetValue(action.Value),
+                        () => valuePattern.Current.Value,
+                        action.Value);
                     break;
                 }
                 case "focus":
@@ -280,7 +275,8 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     // with InvalidOperationException. Treat that as "no readable content" so one node cannot fail the
     // whole snapshot. ElementNotAvailableException (ELEMENT_UNAVAILABLE) and COMException derive from
     // SystemException, not InvalidOperationException, so both still propagate.
-    private static string? ReadOrNull(Func<string?> read)
+    // Internal for tests; must not reference UIA types so it is callable where UIA is unavailable.
+    internal static string? ReadOrNull(Func<string?> read)
     {
         try
         {
@@ -292,13 +288,27 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         }
     }
 
-    // Read-back after a SetValue timeout. Any read failure means "not confirmed", so the caller's
-    // exception filter is false and the original TimeoutException propagates unchanged.
-    private static bool ValueApplied(ValuePattern pattern, string expected)
+    // Some providers (e.g. DevExpress edits) apply the write but never acknowledge it, so UIA times out
+    // afterwards. On timeout, read the value back: if it equals what was written, the write succeeded.
+    // Otherwise the exception filter is false and the original TimeoutException propagates unchanged.
+    // Internal for tests; must not reference UIA types so it is callable where UIA is unavailable.
+    internal static void SetValueTolerant(Action set, Func<string?> read, string expected)
     {
         try
         {
-            return string.Equals(pattern.Current.Value, expected, StringComparison.Ordinal);
+            set();
+        }
+        catch (TimeoutException) when (ValueApplied(read, expected))
+        {
+        }
+    }
+
+    // Any read failure means "not confirmed".
+    private static bool ValueApplied(Func<string?> read, string expected)
+    {
+        try
+        {
+            return string.Equals(read(), expected, StringComparison.Ordinal);
         }
         catch (Exception)
         {
@@ -456,7 +466,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         Capabilities = [.. source.Capabilities],
     };
 
-    private static SemanticException Translate(Exception error, string message) => error switch
+    internal static SemanticException Translate(Exception error, string message) => error switch
     {
         SemanticException semantic => semantic,
         ElementNotAvailableException => new SemanticElementUnavailableException(message, error),
