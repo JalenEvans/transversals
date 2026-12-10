@@ -20,6 +20,31 @@ input.on("line", (line) => {
     return;
   }
 
+  if (mode === "ambiguous-with-window" || mode === "ambiguous-bad-handle") {
+    process.stdout.write(`${JSON.stringify({
+      id: request.id,
+      status: "error",
+      error: {
+        code: "AMBIGUOUS_MATCH",
+        message: "ambiguous",
+        commandIndex: 0,
+        details: {
+          candidates: [
+            {
+              reference: "ref-1",
+              role: "Button",
+              name: "Stop",
+              processId: 4120,
+              windowHandle: mode === "ambiguous-bad-handle" ? 1.5 : 262658,
+            },
+            { reference: "ref-2", role: "Button", name: "Stop", processId: 5230, windowHandle: 393730 },
+          ],
+        },
+      },
+    })}\n`);
+    return;
+  }
+
   if (mode === "ok") {
     process.stdout.write(`${JSON.stringify({
       id: request.id,

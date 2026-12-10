@@ -84,6 +84,50 @@ describe("SemanticAgentClient lifecycle", () => {
     }
   });
 
+  it("passes integer processId and windowHandle on ambiguous candidates through without invalidating the child", async () => {
+    const relay = fakeRelay("ambiguous-with-window");
+    const client = new SemanticAgentClient("test-vm", "guest-agent", relay.spawnProcess);
+
+    try {
+      const outcomes = await settleWithin(
+        Promise.allSettled([client.execute(snapshot), client.execute(snapshot)]),
+      );
+
+      for (const outcome of outcomes) {
+        expect(outcome).toMatchObject({
+          status: "rejected",
+          reason: {
+            code: "AMBIGUOUS_MATCH",
+            commandIndex: 0,
+            details: {
+              candidates: [
+                { reference: "ref-1", role: "Button", name: "Stop", processId: 4120, windowHandle: 262658 },
+                { reference: "ref-2", role: "Button", name: "Stop", processId: 5230, windowHandle: 393730 },
+              ],
+            },
+          },
+        });
+      }
+      expect(relay.spawned).toHaveBeenCalledTimes(1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("treats a non-integer candidate windowHandle as malformed error details", async () => {
+    const relay = fakeRelay("ambiguous-bad-handle", "ok");
+    const client = new SemanticAgentClient("test-vm", "guest-agent", relay.spawnProcess);
+
+    try {
+      await expect(settleWithin(client.execute(snapshot))).rejects.toMatchObject({
+        code: "UPSTREAM_ERROR",
+        message: "Semantic agent returned malformed error details",
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("close rejects active and queued work without spawning again and remains closed", async () => {
     const relay = fakeRelay("hang", "ok");
     const client = new SemanticAgentClient("test-vm", "guest-agent", relay.spawnProcess);

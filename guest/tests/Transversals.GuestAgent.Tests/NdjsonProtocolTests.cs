@@ -153,6 +153,136 @@ public sealed class NdjsonProtocolTests
     }
 
     [Fact]
+    public async Task Ambiguous_candidates_carry_the_top_level_window_process_and_handle()
+    {
+        // Each match sits below a pane and carries its own pid/handle; the summary must report the top-level window's.
+        string tree = """
+            {"id":"desktop","role":"Desktop","children":[
+              {"id":"window-a","role":"Window","name":"App A","processId":4120,"windowHandle":262658,"children":[
+                {"id":"pane-a","role":"Pane","processId":9001,"windowHandle":555001,"children":[
+                  {"id":"stop-a","role":"Button","name":"Stop","processId":9002,"windowHandle":777001}
+                ]}
+              ]},
+              {"id":"window-b","role":"Window","name":"App B","processId":5230,"windowHandle":393730,"children":[
+                {"id":"stop-b","role":"Button","name":"Stop","processId":9003,"windowHandle":777002}
+              ]}
+            ]}
+            """;
+
+        JsonElement[] summaries = await AmbiguousStopCandidates(tree);
+
+        Assert.Equal(2, summaries.Length);
+        Assert.Equal(4120, summaries[0].GetProperty("processId").GetInt32());
+        Assert.Equal(262658, summaries[0].GetProperty("windowHandle").GetInt64());
+        Assert.Equal(5230, summaries[1].GetProperty("processId").GetInt32());
+        Assert.Equal(393730, summaries[1].GetProperty("windowHandle").GetInt64());
+    }
+
+    [Fact]
+    public async Task Ambiguous_candidate_that_is_a_top_level_window_uses_its_own_values_and_missing_values_are_omitted()
+    {
+        string tree = """
+            {"id":"desktop","role":"Desktop","children":[
+              {"id":"stop-top","role":"Button","name":"Stop","processId":6340,"windowHandle":524802},
+              {"id":"window-unhandled","role":"Window","name":"No Handle","children":[
+                {"id":"stop-nested","role":"Button","name":"Stop","processId":9004,"windowHandle":777003}
+              ]}
+            ]}
+            """;
+
+        JsonElement[] summaries = await AmbiguousStopCandidates(tree);
+
+        Assert.Equal(2, summaries.Length);
+        Assert.Equal(6340, summaries[0].GetProperty("processId").GetInt32());
+        Assert.Equal(524802, summaries[0].GetProperty("windowHandle").GetInt64());
+        Assert.False(summaries[1].TryGetProperty("processId", out _));
+        Assert.False(summaries[1].TryGetProperty("windowHandle", out _));
+    }
+
+    private static async Task<JsonElement[]> AmbiguousStopCandidates(string treeJson)
+    {
+        BackendProxy backend = SemanticContract.CreateProxy<BackendProxy>("ISemanticBackend");
+        backend.Root = SemanticContract.FromJson("SemanticNode", treeJson);
+        ClockProxy clock = SemanticContract.CreateProxy<ClockProxy>("ISemanticClock");
+        object session = SemanticContract.Create("SemanticSession", backend, clock);
+        object handler = SemanticContract.Create("NdjsonProtocolHandler", session);
+
+        string response = (string)(await SemanticContract.CallAsync(
+            handler,
+            "HandleLineAsync",
+            """{"id":"window-candidates","commands":[{"type":"find","locator":{"role":"Button","name":"Stop"}}]}""",
+            CancellationToken.None))!;
+
+        using JsonDocument parsed = JsonDocument.Parse(response);
+        JsonElement error = parsed.RootElement.GetProperty("error");
+        Assert.Equal("AMBIGUOUS_MATCH", error.GetProperty("code").GetString());
+        return error.GetProperty("details").GetProperty("candidates").EnumerateArray()
+            .Select(summary => summary.Clone())
+            .ToArray();
+    }
+
+    [Theory]
+    [InlineData("""{"type":"snapshot","scope":{"windowHandle":"262658"}}""")]
+    [InlineData("""{"type":"snapshot","scope":{"windowHandle":1.5}}""")]
+    [InlineData("""{"type":"find","locator":{"automationId":"stop"},"scope":{"windowHandle":"262658"}}""")]
+    public async Task Badly_typed_scope_window_handle_returns_invalid_request(string command)
+    {
+        (object handler, BackendProxy backend) = CreateHandler();
+
+        string response = (string)(await SemanticContract.CallAsync(
+            handler,
+            "HandleLineAsync",
+            $$"""{"id":"bad-window-handle","commands":[{{command}}]}""",
+            CancellationToken.None))!;
+
+        using JsonDocument parsed = JsonDocument.Parse(response);
+        JsonElement root = parsed.RootElement;
+        Assert.Equal("error", root.GetProperty("status").GetString());
+        Assert.Equal("INVALID_REQUEST", root.GetProperty("error").GetProperty("code").GetString());
+        Assert.Equal(0, root.GetProperty("error").GetProperty("commandIndex").GetInt32());
+        Assert.Empty(backend.Actions);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"snapshot","scope":{"windowHandel":262658}}""")]
+    [InlineData("""{"type":"find","locator":{"automationId":"stop"},"scope":{"processId":4120,"unexpected":true}}""")]
+    public async Task Unknown_scope_key_returns_invalid_request(string command)
+    {
+        (object handler, BackendProxy backend) = CreateHandler();
+
+        string response = (string)(await SemanticContract.CallAsync(
+            handler,
+            "HandleLineAsync",
+            $$"""{"id":"unknown-scope-key","commands":[{{command}}]}""",
+            CancellationToken.None))!;
+
+        using JsonDocument parsed = JsonDocument.Parse(response);
+        JsonElement root = parsed.RootElement;
+        Assert.Equal("error", root.GetProperty("status").GetString());
+        Assert.Equal("INVALID_REQUEST", root.GetProperty("error").GetProperty("code").GetString());
+        Assert.Equal(0, root.GetProperty("error").GetProperty("commandIndex").GetInt32());
+        Assert.Empty(backend.Actions);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"snapshot","scope":{"windowHandle":262658}}""")]
+    [InlineData("""{"type":"find","locator":{"automationId":"stop"},"scope":{"windowHandle":262658,"processId":4120,"windowName":"App"}}""")]
+    public async Task Scope_with_window_handle_is_accepted(string command)
+    {
+        (object handler, _) = CreateHandler();
+
+        string response = (string)(await SemanticContract.CallAsync(
+            handler,
+            "HandleLineAsync",
+            $$"""{"id":"window-handle-scope","commands":[{{command}}]}""",
+            CancellationToken.None))!;
+
+        using JsonDocument parsed = JsonDocument.Parse(response);
+        Assert.Equal("ok", parsed.RootElement.GetProperty("status").GetString());
+        Assert.Equal(1, parsed.RootElement.GetProperty("results").GetArrayLength());
+    }
+
+    [Fact]
     public async Task Oversized_snapshot_is_valid_and_reports_credible_truncation_with_an_injected_budget()
     {
         const int responseByteBudget = 64 * 1024;

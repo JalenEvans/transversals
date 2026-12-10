@@ -47,6 +47,7 @@ export type SemanticLocator = {
 
 export type SemanticScope = {
   processId?: number;
+  windowHandle?: number;
   windowName?: string;
   windowLocator?: SemanticLocator;
   maxDepth?: number;
@@ -67,6 +68,8 @@ export type SemanticCandidateSummary = {
   name?: string;
   text?: string;
   automationId?: string;
+  processId?: number;
+  windowHandle?: number;
 };
 
 export type SemanticSnapshotTruncation = {
@@ -641,10 +644,13 @@ function parseGuestErrorDetails(
   for (const valueCandidate of value.candidates) {
     if (!isRecord(valueCandidate) || typeof valueCandidate.role !== "string" ||
         valueCandidate.role.length === 0) return undefined;
-    const allowed = new Set(["reference", "role", "name", "text", "automationId"]);
+    const allowed = new Set(["reference", "role", "name", "text", "automationId", "processId", "windowHandle"]);
     if (Object.keys(valueCandidate).some((key) => !allowed.has(key))) return undefined;
     for (const key of ["reference", "name", "text", "automationId"] as const) {
       if (valueCandidate[key] !== undefined && typeof valueCandidate[key] !== "string") return undefined;
+    }
+    for (const key of ["processId", "windowHandle"] as const) {
+      if (valueCandidate[key] !== undefined && !Number.isInteger(valueCandidate[key])) return undefined;
     }
     candidates.push({
       ...(valueCandidate.reference === undefined ? {} : { reference: valueCandidate.reference as string }),
@@ -654,6 +660,10 @@ function parseGuestErrorDetails(
       ...(valueCandidate.automationId === undefined
         ? {}
         : { automationId: valueCandidate.automationId as string }),
+      ...(valueCandidate.processId === undefined ? {} : { processId: valueCandidate.processId as number }),
+      ...(valueCandidate.windowHandle === undefined
+        ? {}
+        : { windowHandle: valueCandidate.windowHandle as number }),
     });
   }
   return { candidates };

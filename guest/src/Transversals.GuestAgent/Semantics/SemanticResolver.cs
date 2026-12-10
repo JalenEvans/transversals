@@ -70,8 +70,9 @@ public sealed class SemanticResolver
 
     private static SemanticNode? SelectIfAny(IEnumerable<Entry> source, int? index)
     {
-        List<SemanticNode> nodes = source.Select(entry => entry.Node).ToList();
-        if (nodes.Count == 0) return null;
+        List<Entry> entries = source.ToList();
+        if (entries.Count == 0) return null;
+        List<SemanticNode> nodes = entries.Select(entry => entry.Node).ToList();
 
         if (index is int selected)
         {
@@ -86,16 +87,18 @@ public sealed class SemanticResolver
         return nodes.Count == 1
             ? nodes[0]
             : throw new SemanticAmbiguousException(
-                nodes.Take(SemanticLimits.AmbiguousCandidateSummaries).Select(CandidateSummary).ToList(),
+                entries.Take(SemanticLimits.AmbiguousCandidateSummaries).Select(CandidateSummary).ToList(),
                 $"The semantic locator matched {nodes.Count} elements; supply an explicit index.");
     }
 
-    private static SemanticCandidateSummary CandidateSummary(SemanticNode node) => new(
-        node.Reference,
-        node.Role,
-        node.Name,
-        node.Text,
-        node.AutomationId);
+    private static SemanticCandidateSummary CandidateSummary(Entry entry) => new(
+        entry.Node.Reference,
+        entry.Node.Role,
+        entry.Node.Name,
+        entry.Node.Text,
+        entry.Node.AutomationId,
+        entry.TopLevel?.ProcessId,
+        entry.TopLevel?.WindowHandle);
 
     private static bool DirectMatches(SemanticNode node, SemanticLocator locator) =>
         RoleMatches(node, locator.Role) &&
@@ -188,5 +191,14 @@ public sealed class SemanticResolver
         }
     }
 
-    private sealed record Entry(SemanticNode Node, SemanticNode? Parent, IReadOnlyList<SemanticNode> Ancestors);
+    private sealed record Entry(SemanticNode Node, SemanticNode? Parent, IReadOnlyList<SemanticNode> Ancestors)
+    {
+        // The direct child of the resolve root on this entry's path; the root itself has none.
+        public SemanticNode? TopLevel => Ancestors.Count switch
+        {
+            0 => null,
+            1 => Node,
+            _ => Ancestors[1],
+        };
+    }
 }
