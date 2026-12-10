@@ -82,9 +82,9 @@ y = screen.top  + py * screen.height / imageHeight   (rounded to integers)
 
 **Restore safety.** `vm_restore` only ever restores the snapshot named `transversals-baseline` that `setup` created. It fails if there isn't exactly one.
 
-**Truncation.** `run_powershell` output is capped, with the `stdoutTruncated` / `stderrTruncated` flags above. `ui_snapshot` is bounded by depth, node count, and response size; a truncated snapshot includes truncation metadata (e.g. `reasons`, `includedNodes`, `omittedNodesAtLeast`, `truncatedFields`).
+**Truncation.** `run_powershell` output is capped, with the `stdoutTruncated` / `stderrTruncated` flags above. `ui_snapshot` is bounded by depth, node count, and response size; a truncated snapshot includes truncation metadata (e.g. `reasons`, `includedNodes`, `omittedNodesAtLeast`, `truncatedFields`). An element that can't be read (a provider error, or it disappeared mid-snapshot) is skipped and counted in `omittedNodesAtLeast` with reason `elementError` instead of failing the snapshot; unreadable values or text are left out of the node.
 
-**Semantic locators** match on `role`, `name`, `text`, `value`, and `ancestor`/`descendant`/`sibling` context, with optional `fuzzy` and zero-based `index`. No match returns `NOT_FOUND`. An ambiguous match returns `AMBIGUOUS_MATCH` with a few candidates instead of guessing; locator-ambiguity candidates include the `processId` and `windowHandle` of their top-level window when known. To target one of several windows of the same app, set `scope.windowHandle` to a handle from `list_windows` (or a candidate's `windowHandle`). Scope filters (`processId`, `windowHandle`, `windowName`) must all match, a handle that matches no window returns `NOT_FOUND`, and unknown scope keys return `INVALID_REQUEST`. References are valid only for the current snapshot; `ref: "$last"` reuses the latest reference within a batch.
+**Semantic locators** match on `role`, `name`, `text`, `value`, and `ancestor`/`descendant`/`sibling` context, with optional `fuzzy` and zero-based `index`. No match returns `NOT_FOUND`. An ambiguous match returns `AMBIGUOUS_MATCH` with a few candidates instead of guessing; locator-ambiguity candidates include the `processId` and `windowHandle` of their top-level window when known. To target one of several windows of the same app, set `scope.windowHandle` to a handle from `list_windows` (or a candidate's `windowHandle`). Scope filters (`processId`, `windowHandle`, `windowName`) must all match, a handle that matches no window returns `NOT_FOUND`, and unknown scope keys return `INVALID_REQUEST`. A UI Automation call that times out (e.g. a provider that never responds) returns `TIMEOUT` instead of `BACKEND_FAILURE`; check the result with an assert and retry. A `value` write that timed out but reads back exactly as requested counts as success. References are valid only for the current snapshot; `ref: "$last"` reuses the latest reference within a batch.
 
 ## Live stream
 
@@ -175,6 +175,7 @@ npm install
 npm run build          # compile the host (tsc)
 npm test               # host tests (vitest)
 npm run verify         # tests, typecheck, build, guest tests and build
+npm run guest:test:windows  # Windows-only UI Automation tests (run on Windows)
 npm run guest:publish  # publish the self-contained win-arm64 agent to dist/guest/win-arm64
 npm run pkg            # build out/transversals-<version>.pkg (unsigned, bundles Node 22 arm64)
 ```
