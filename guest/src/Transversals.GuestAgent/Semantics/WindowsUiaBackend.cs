@@ -232,13 +232,13 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
 
         if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object? valuePattern))
         {
-            node.Value = EmptyToNull(((ValuePattern)valuePattern).Current.Value);
+            node.Value = EmptyToNull(ReadOrNull(() => ((ValuePattern)valuePattern).Current.Value));
             node.Capabilities.Add("Value");
         }
 
         if (element.TryGetCurrentPattern(TextPattern.Pattern, out object? textPattern))
         {
-            string text = ((TextPattern)textPattern).DocumentRange.GetText(4096).TrimEnd('\r', '\n');
+            string? text = ReadOrNull(() => ((TextPattern)textPattern).DocumentRange.GetText(4096))?.TrimEnd('\r', '\n');
             node.Text = EmptyToNull(text);
         }
 
@@ -263,6 +263,22 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     {
         if (element.TryGetCurrentPattern(pattern, out _) && !node.Capabilities.Contains(capability))
             node.Capabilities.Add(capability);
+    }
+
+    // Some providers (e.g. DevExpress password edits) expose Value/Text patterns but refuse the read
+    // with InvalidOperationException. Treat that as "no readable content" so one node cannot fail the
+    // whole snapshot. ElementNotAvailableException (ELEMENT_UNAVAILABLE) and COMException derive from
+    // SystemException, not InvalidOperationException, so both still propagate.
+    private static string? ReadOrNull(Func<string?> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     private static T Pattern<T>(AutomationElement element, AutomationPattern pattern, string capability)
@@ -345,7 +361,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     {
         string? text = null;
         if (element.TryGetCurrentPattern(TextPattern.Pattern, out object? pattern) && pattern is TextPattern textPattern)
-            text = EmptyToNull(textPattern.DocumentRange.GetText(4096).TrimEnd('\r', '\n'));
+            text = EmptyToNull(ReadOrNull(() => textPattern.DocumentRange.GetText(4096))?.TrimEnd('\r', '\n'));
         return new SemanticCandidateSummary(
             null,
             Role(current.ControlType),
