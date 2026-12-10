@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Windows.Automation;
 
 namespace Transversals.GuestAgent.Semantics;
@@ -37,26 +38,41 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                                        !string.IsNullOrWhiteSpace(scope.WindowName);
             bool matchedWindow = false;
 
-            foreach (AutomationElement window in Children(desktop))
+            using IEnumerator<AutomationElement> windows = Children(desktop).GetEnumerator();
+            while (TryMoveNext(windows, truncationReasons, ref omittedNodes))
             {
+                AutomationElement window = windows.Current;
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!WindowMatches(window, scope)) continue;
-                matchedWindow = true;
-                if (remaining <= 0)
+                SemanticNode? child;
+                try
                 {
-                    truncationReasons.Add("maxNodes");
+                    if (!WindowMatches(window, scope)) continue;
+                    if (remaining <= 0)
+                    {
+                        matchedWindow = true;
+                        truncationReasons.Add("maxNodes");
+                        omittedNodes++;
+                        break;
+                    }
+
+                    child = BuildTree(
+                        window,
+                        depth: 0,
+                        scope.MaxDepth,
+                        ref remaining,
+                        truncationReasons,
+                        ref omittedNodes,
+                        cancellationToken);
+                }
+                catch (Exception error) when (IsSkippableElementError(error))
+                {
+                    // A skipped window does not count as matched.
+                    truncationReasons.Add("elementError");
                     omittedNodes++;
-                    break;
+                    continue;
                 }
 
-                SemanticNode? child = BuildTree(
-                    window,
-                    depth: 0,
-                    scope.MaxDepth,
-                    ref remaining,
-                    truncationReasons,
-                    ref omittedNodes,
-                    cancellationToken);
+                matchedWindow = true;
                 if (child is not null) root.Children.Add(child);
             }
 
@@ -184,9 +200,10 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
 
         SemanticNode node = CreateNode(element);
         remaining--;
+        using IEnumerator<AutomationElement> children = Children(element).GetEnumerator();
         if (depth >= maxDepth)
         {
-            if (Children(element).Any())
+            if (TryMoveNext(children, truncationReasons, ref omittedNodes))
             {
                 truncationReasons.Add("maxDepth");
                 omittedNodes++;
@@ -194,7 +211,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             return node;
         }
 
-        foreach (AutomationElement child in Children(element))
+        while (TryMoveNext(children, truncationReasons, ref omittedNodes))
         {
             if (remaining <= 0)
             {
@@ -202,14 +219,28 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 omittedNodes++;
                 break;
             }
-            SemanticNode? childNode = BuildTree(
-                child,
-                depth + 1,
-                maxDepth,
-                ref remaining,
-                truncationReasons,
-                ref omittedNodes,
-                cancellationToken);
+
+            SemanticNode? childNode;
+            try
+            {
+                childNode = BuildTree(
+                    children.Current,
+                    depth + 1,
+                    maxDepth,
+                    ref remaining,
+                    truncationReasons,
+                    ref omittedNodes,
+                    cancellationToken);
+            }
+            catch (Exception error) when (IsSkippableElementError(error))
+            {
+                // The failed subtree is dropped whole; any ids it registered are never returned, and
+                // _elements is cleared at the next snapshot.
+                truncationReasons.Add("elementError");
+                omittedNodes++;
+                continue;
+            }
+
             if (childNode is not null) node.Children.Add(childNode);
         }
 
@@ -403,6 +434,30 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             EmptyToNull(current.Name),
             text,
             EmptyToNull(current.AutomationId));
+    }
+
+    // Errors a single element can raise while it is read or walked (it vanished, its provider failed or
+    // timed out). The snapshot skips that element and reports "elementError" instead of failing whole.
+    private static bool IsSkippableElementError(Exception error) =>
+        error is InvalidOperationException or COMException or TimeoutException or ElementNotAvailableException;
+
+    // Advances a child walk. If the walk itself fails, stops walking this parent and records it;
+    // children already built are kept.
+    private static bool TryMoveNext(
+        IEnumerator<AutomationElement> children,
+        HashSet<string> truncationReasons,
+        ref int omittedNodes)
+    {
+        try
+        {
+            return children.MoveNext();
+        }
+        catch (Exception error) when (IsSkippableElementError(error))
+        {
+            truncationReasons.Add("elementError");
+            omittedNodes++;
+            return false;
+        }
     }
 
     private static IEnumerable<AutomationElement> Children(AutomationElement parent)

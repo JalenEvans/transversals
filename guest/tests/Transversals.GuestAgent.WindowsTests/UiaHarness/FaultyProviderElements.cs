@@ -15,9 +15,13 @@ internal static class FaultyProviderElements
     public static UIElement UnreadableValue(string automationId, string name) =>
         Named(new UnreadableValueElement(), automationId, name);
 
-    /// <summary>An element whose provider throws <see cref="InvalidOperationException"/> when its name is read.</summary>
-    public static UIElement UnreadableName(string automationId) =>
-        Named(new UnreadableNameElement(), automationId, name: null);
+    /// <summary>
+    /// An element that reports itself gone when its name is read: the client sees
+    /// <see cref="ElementNotAvailableException"/>. (WPF swallows <see cref="InvalidOperationException"/>
+    /// thrown from peer Core property methods, so that cannot provoke a client-side failure.)
+    /// </summary>
+    public static UIElement VanishingName(string automationId) =>
+        Named(new VanishingNameElement(), automationId, name: null);
 
     private static UIElement Named(FrameworkElement element, string automationId, string? name)
     {
@@ -56,19 +60,19 @@ internal static class FaultyProviderElements
         protected override bool IsContentElementCore() => true;
     }
 
-    private sealed class UnreadableNameElement : FrameworkElement
+    private sealed class VanishingNameElement : FrameworkElement
     {
-        protected override AutomationPeer OnCreateAutomationPeer() => new UnreadableNamePeer(this);
+        protected override AutomationPeer OnCreateAutomationPeer() => new VanishingNamePeer(this);
     }
 
-    private sealed class UnreadableNamePeer(FrameworkElement owner) : FrameworkElementAutomationPeer(owner)
+    private sealed class VanishingNamePeer(FrameworkElement owner) : FrameworkElementAutomationPeer(owner)
     {
         protected override string GetNameCore() =>
-            throw new InvalidOperationException("Harness: the provider refuses to read its name.");
+            throw new ElementNotAvailableException("Harness: the element vanished while its name was read.");
 
         protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Custom;
 
-        protected override string GetClassNameCore() => nameof(UnreadableNameElement);
+        protected override string GetClassNameCore() => nameof(VanishingNameElement);
 
         protected override bool IsControlElementCore() => true;
 

@@ -75,7 +75,7 @@ export type SemanticCandidateSummary = {
 
 export type SemanticSnapshotTruncation = {
   truncated: true;
-  reasons: Array<"maxNodes" | "maxDepth" | "utf8ByteBudget">;
+  reasons: Array<"maxNodes" | "maxDepth" | "utf8ByteBudget" | "elementError">;
   byteBudget?: number;
   includedNodes: number;
   omittedNodesAtLeast: number;
