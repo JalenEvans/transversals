@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build
+
+  guest:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      # Builds every project in the solution (equivalent of guest:build) and runs the cross-platform tests.
+      - run: dotnet test guest/Transversals.GuestAgent.sln --configuration Release
+      # Windows-only UIA tests against real WPF windows; deliberately not part of the solution.
+      - run: dotnet test guest/tests/Transversals.GuestAgent.WindowsTests/Transversals.GuestAgent.WindowsTests.csproj --configuration Release
