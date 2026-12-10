@@ -105,9 +105,20 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                     Pattern<InvokePattern>(element, InvokePattern.Pattern, "Invoke").Invoke();
                     break;
                 case "value":
+                {
                     if (action.Value is null) throw new SemanticProtocolException("Value actions require a value.");
-                    Pattern<ValuePattern>(element, ValuePattern.Pattern, "Value").SetValue(action.Value);
+                    ValuePattern valuePattern = Pattern<ValuePattern>(element, ValuePattern.Pattern, "Value");
+                    try
+                    {
+                        valuePattern.SetValue(action.Value);
+                    }
+                    catch (TimeoutException) when (ValueApplied(valuePattern, action.Value))
+                    {
+                        // Some providers (e.g. DevExpress edits) apply the write but never acknowledge it,
+                        // so UIA times out afterwards. If the value is in place, the action succeeded.
+                    }
                     break;
+                }
                 case "focus":
                     element.SetFocus();
                     break;
@@ -278,6 +289,20 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         catch (InvalidOperationException)
         {
             return null;
+        }
+    }
+
+    // Read-back after a SetValue timeout. Any read failure means "not confirmed", so the caller's
+    // exception filter is false and the original TimeoutException propagates unchanged.
+    private static bool ValueApplied(ValuePattern pattern, string expected)
+    {
+        try
+        {
+            return string.Equals(pattern.Current.Value, expected, StringComparison.Ordinal);
+        }
+        catch (Exception)
+        {
+            return false;
         }
     }
 
