@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Windows-only tests that drive real UI Automation against WPF windows hosted in-process.
+    They need the Microsoft.WindowsDesktop.App runtime, which macOS does not have: a test host that
+    references it aborts before any test runs. This project is therefore deliberately NOT part of
+    Transversals.GuestAgent.sln, so `npm run guest:test` on macOS is unaffected.
+    Run on Windows: dotnet test guest/tests/Transversals.GuestAgent.WindowsTests
+  -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Transversals.GuestAgent\Transversals.GuestAgent.csproj" />
+  </ItemGroup>
+</Project>

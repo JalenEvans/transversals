@@ -1,0 +1,117 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Threading;
+
+namespace Transversals.GuestAgent.WindowsTests.UiaHarness;
+
+/// <summary>
+/// Shows a WPF window on its own STA thread running a dispatcher loop. The UI Automation client
+/// (the code under test) must call from a different thread: a client and provider sharing one
+/// thread deadlock, because UIA dispatches provider calls onto the window's thread.
+/// Tests should scope snapshots with <see cref="Environment.ProcessId"/> and <see cref="WindowHandle"/>.
+/// </summary>
+internal sealed class StaWpfWindowHost : IDisposable
+{
+    private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
+
+    private readonly Thread _thread;
+    private readonly Dispatcher _dispatcher;
+    private readonly Window _window;
+    private bool _disposed;
+
+    private StaWpfWindowHost(Thread thread, Dispatcher dispatcher, Window window, long windowHandle, string title)
+    {
+        _thread = thread;
+        _dispatcher = dispatcher;
+        _window = window;
+        WindowHandle = windowHandle;
+        Title = title;
+    }
+
+    public long WindowHandle { get; }
+
+    public string Title { get; }
+
+    /// <summary>
+    /// Shows a window whose content is a vertical stack of the elements <paramref name="createContent"/>
+    /// returns. The factory runs on the STA thread, so it must create the WPF elements itself.
+    /// Returns once the window has been shown and rendered.
+    /// </summary>
+    public static StaWpfWindowHost Show(Func<IEnumerable<UIElement>> createContent)
+    {
+        ArgumentNullException.ThrowIfNull(createContent);
+        string title = $"Transversals UIA harness {Guid.NewGuid():N}";
+        TaskCompletionSource<(Dispatcher Dispatcher, Window Window, long Handle)> ready =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Thread thread = new(() =>
+        {
+            Window window;
+            try
+            {
+                StackPanel panel = new();
+                foreach (UIElement element in createContent()) panel.Children.Add(element);
+                window = new Window
+                {
+                    Title = title,
+                    Content = panel,
+                    Width = 360,
+                    Height = 240,
+                    Left = 0,
+                    Top = 0,
+                    WindowStartupLocation = WindowStartupLocation.Manual,
+                    ShowActivated = false,
+                };
+                window.Show();
+                long handle = new WindowInteropHelper(window).Handle.ToInt64();
+                Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
+                // Signal only after the first layout/render pass has drained.
+                dispatcher.BeginInvoke(
+                    DispatcherPriority.ApplicationIdle,
+                    () => ready.TrySetResult((dispatcher, window, handle)));
+            }
+            catch (Exception error)
+            {
+                ready.TrySetException(error);
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+                return;
+            }
+
+            Dispatcher.Run();
+        })
+        {
+            IsBackground = true,
+            Name = "UIA harness STA",
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+
+        if (!ready.Task.Wait(StartupTimeout))
+            throw new TimeoutException($"The harness window did not render within {StartupTimeout.TotalSeconds:0} s.");
+
+        (Dispatcher dispatcher, Window shown, long windowHandle) = ready.Task.Result;
+        return new StaWpfWindowHost(thread, dispatcher, shown, windowHandle, title);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        try
+        {
+            if (!_dispatcher.HasShutdownStarted)
+            {
+                _dispatcher.Invoke(_window.Close, DispatcherPriority.Send, CancellationToken.None, ShutdownTimeout);
+                _dispatcher.InvokeShutdown();
+            }
+        }
+        finally
+        {
+            // Background thread: a hung provider cannot keep the test process alive.
+            _thread.Join(ShutdownTimeout);
+        }
+    }
+}
