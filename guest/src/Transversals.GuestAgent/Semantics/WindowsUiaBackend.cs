@@ -471,6 +471,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         SemanticException semantic => semantic,
         ElementNotAvailableException => new SemanticElementUnavailableException(message, error),
         UnauthorizedAccessException => new SemanticAccessException(message, error),
+        TimeoutException => new SemanticOperationTimeoutException(message, error),
         _ => new SemanticBackendException(message, error),
     };
 }

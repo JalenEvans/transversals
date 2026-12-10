@@ -375,7 +375,7 @@ describe("H-5 agent unavailable", () => {
 });
 
 describe("H-6 agent error mapping", () => {
-  it.each(["INVALID_REQUEST", "CAPABILITY_UNAVAILABLE", "BACKEND_FAILURE", "NOT_FOUND"])(
+  it.each(["INVALID_REQUEST", "CAPABILITY_UNAVAILABLE", "BACKEND_FAILURE", "NOT_FOUND", "TIMEOUT"])(
     "run_powershell surfaces agent %s as the same operator error code",
     async (code) => {
       const agent = createFakeGuestAgent({

@@ -108,6 +108,7 @@ public static class SemanticErrorCodes
     public const string InvalidRequest = "INVALID_REQUEST";
     public const string ElementUnavailable = "ELEMENT_UNAVAILABLE";
     public const string AccessDenied = "ACCESS_DENIED";
+    public const string Timeout = "TIMEOUT";
     public const string BackendFailure = "BACKEND_FAILURE";
 }
 
@@ -183,6 +184,13 @@ public sealed class SemanticElementUnavailableException : SemanticException
 {
     public SemanticElementUnavailableException(string message, Exception? innerException = null)
         : base(SemanticErrorCodes.ElementUnavailable, message, innerException) { }
+}
+
+// A UI Automation call timed out (TIMEOUT). Distinct from SemanticTimeoutException (ASSERTION_TIMEOUT).
+public sealed class SemanticOperationTimeoutException : SemanticException
+{
+    public SemanticOperationTimeoutException(string message, Exception? innerException = null)
+        : base(SemanticErrorCodes.Timeout, message, innerException) { }
 }
 
 public sealed class SemanticAccessException : SemanticException

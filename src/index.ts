@@ -182,6 +182,7 @@ type ErrorCode =
   | "INVALID_REQUEST"
   | "ELEMENT_UNAVAILABLE"
   | "ACCESS_DENIED"
+  | "TIMEOUT"
   | "BACKEND_FAILURE";
 
 export class OperatorError extends Error {
