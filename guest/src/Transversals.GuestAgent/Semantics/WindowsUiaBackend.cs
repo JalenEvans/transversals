@@ -39,11 +39,18 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             bool matchedWindow = false;
 
             using IEnumerator<AutomationElement> windows = Children(desktop).GetEnumerator();
-            while (TryMoveNext(windows, truncationReasons, ref omittedNodes))
+            // A failure (including a timeout) while walking the desktop stops the walk; windows already
+            // built are kept.
+            while (TryMoveNext(windows, IsSkippableElementError, truncationReasons))
             {
                 AutomationElement window = windows.Current;
                 cancellationToken.ThrowIfCancellationRequested();
                 SemanticNode? child;
+                // The window is built against its own budget and truncation state, committed only if it
+                // succeeds, so a skipped window neither starves later windows nor leaves stale reasons.
+                int remainingBeforeWindow = remaining;
+                HashSet<string> windowReasons = new(StringComparer.Ordinal);
+                int windowOmittedNodes = 0;
                 try
                 {
                     if (!WindowMatches(window, scope)) continue;
@@ -60,24 +67,32 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                         depth: 0,
                         scope.MaxDepth,
                         ref remaining,
-                        truncationReasons,
-                        ref omittedNodes,
+                        windowReasons,
+                        ref windowOmittedNodes,
                         cancellationToken);
                 }
                 catch (Exception error) when (IsSkippableElementError(error))
                 {
-                    // A skipped window does not count as matched.
+                    // Timeouts inside the window propagate to here, so a hung window costs one timeout,
+                    // not one per element. A skipped window does not count as matched.
+                    remaining = remainingBeforeWindow;
                     truncationReasons.Add("elementError");
                     omittedNodes++;
                     continue;
                 }
 
+                truncationReasons.UnionWith(windowReasons);
+                omittedNodes += windowOmittedNodes;
                 matchedWindow = true;
                 if (child is not null) root.Children.Add(child);
             }
 
             if (requiresWindowMatch && !matchedWindow)
-                throw new SemanticNotFoundException("No window matched the requested scope.");
+            {
+                throw new SemanticNotFoundException(truncationReasons.Contains("elementError")
+                    ? "No readable window matched the requested scope; some windows could not be read."
+                    : "No window matched the requested scope.");
+            }
 
             if (scope.WindowLocator is not null)
             {
@@ -203,7 +218,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         using IEnumerator<AutomationElement> children = Children(element).GetEnumerator();
         if (depth >= maxDepth)
         {
-            if (TryMoveNext(children, truncationReasons, ref omittedNodes))
+            if (TryMoveNext(children, IsSkippableWithinWindow, truncationReasons))
             {
                 truncationReasons.Add("maxDepth");
                 omittedNodes++;
@@ -211,7 +226,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             return node;
         }
 
-        while (TryMoveNext(children, truncationReasons, ref omittedNodes))
+        while (TryMoveNext(children, IsSkippableWithinWindow, truncationReasons))
         {
             if (remaining <= 0)
             {
@@ -232,10 +247,10 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                     ref omittedNodes,
                     cancellationToken);
             }
-            catch (Exception error) when (IsSkippableElementError(error))
+            catch (Exception error) when (IsSkippableWithinWindow(error))
             {
-                // The failed subtree is dropped whole; any ids it registered are never returned, and
-                // _elements is cleared at the next snapshot.
+                // Only this child's own read can fail here (its children handle their own errors); any
+                // id it registered is never returned, and _elements is cleared at the next snapshot.
                 truncationReasons.Add("elementError");
                 omittedNodes++;
                 continue;
@@ -441,21 +456,27 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     private static bool IsSkippableElementError(Exception error) =>
         error is InvalidOperationException or COMException or TimeoutException or ElementNotAvailableException;
 
-    // Advances a child walk. If the walk itself fails, stops walking this parent and records it;
-    // children already built are kept.
+    // Within a window, a timeout (~10s each) is not skipped per element: it propagates so the whole
+    // top-level window is skipped once, keeping a hung window from stacking timeouts past the host's
+    // request limit.
+    private static bool IsSkippableWithinWindow(Exception error) =>
+        IsSkippableElementError(error) && error is not TimeoutException;
+
+    // Advances a child walk. If the walk itself fails with a skippable error, stops walking this parent
+    // and records it; children already built are kept. omittedNodes is not incremented: no node is
+    // known to exist past the failure, and the count must stay a lower bound.
     private static bool TryMoveNext(
         IEnumerator<AutomationElement> children,
-        HashSet<string> truncationReasons,
-        ref int omittedNodes)
+        Func<Exception, bool> isSkippable,
+        HashSet<string> truncationReasons)
     {
         try
         {
             return children.MoveNext();
         }
-        catch (Exception error) when (IsSkippableElementError(error))
+        catch (Exception error) when (isSkippable(error))
         {
             truncationReasons.Add("elementError");
-            omittedNodes++;
             return false;
         }
     }
