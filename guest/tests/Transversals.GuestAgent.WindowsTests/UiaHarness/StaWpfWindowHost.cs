@@ -46,8 +46,10 @@ internal sealed class StaWpfWindowHost : IDisposable
         TaskCompletionSource<(Dispatcher Dispatcher, Window Window, long Handle)> ready =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        Dispatcher? threadDispatcher = null;
         Thread thread = new(() =>
         {
+            Volatile.Write(ref threadDispatcher, Dispatcher.CurrentDispatcher);
             Window window;
             try
             {
@@ -88,10 +90,16 @@ internal sealed class StaWpfWindowHost : IDisposable
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
 
-        if (!ready.Task.Wait(StartupTimeout))
+        // Task.Wait(timeout) would itself throw AggregateException on a faulted task; WaitAny does not.
+        if (Task.WaitAny(new Task[] { ready.Task }, StartupTimeout) < 0)
+        {
+            // Best effort: stop the STA dispatcher so the window and thread are not leaked.
+            Volatile.Read(ref threadDispatcher)?.BeginInvokeShutdown(DispatcherPriority.Send);
             throw new TimeoutException($"The harness window did not render within {StartupTimeout.TotalSeconds:0} s.");
+        }
 
-        (Dispatcher dispatcher, Window shown, long windowHandle) = ready.Task.Result;
+        // Completed: GetResult rethrows the original startup exception, not an AggregateException.
+        (Dispatcher dispatcher, Window shown, long windowHandle) = ready.Task.GetAwaiter().GetResult();
         return new StaWpfWindowHost(thread, dispatcher, shown, windowHandle, title);
     }
 

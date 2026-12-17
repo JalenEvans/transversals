@@ -13,7 +13,7 @@ public sealed class UiaErrorTranslationTests
 
         SemanticException translated = WindowsUiaBackend.Translate(timeout, "UI Automation action 'value' failed.");
 
-        Assert.Equal("TIMEOUT", translated.Code);
+        Assert.Equal(SemanticErrorCodes.Timeout, translated.Code);
         Assert.Equal("UI Automation action 'value' failed.", translated.Message);
         Assert.Same(timeout, translated.InnerException);
     }
