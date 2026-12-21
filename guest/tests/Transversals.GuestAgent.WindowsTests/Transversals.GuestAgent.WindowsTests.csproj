@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!--
-    Windows-only tests that drive real UI Automation against WPF windows hosted in-process.
+    Windows-only tests that drive real UI Automation against WPF windows hosted in-process and, for
+    providers that stall, against windows in the Transversals.GuestAgent.StallHost helper process (UI
+    Automation calls serialize within one process, so a stalling provider cannot share the test process).
     They need the Microsoft.WindowsDesktop.App runtime, which macOS does not have: a test host that
     references it aborts before any test runs. This project is therefore deliberately NOT part of
     Transversals.GuestAgent.sln, so `npm run guest:test` on macOS is unaffected.
@@ -23,5 +25,20 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Transversals.GuestAgent\Transversals.GuestAgent.csproj" />
+    <!--
+      Helper process for out-of-process stalling windows. It is built with this project but never referenced
+      as an assembly; its built output (whatever its output path is) arrives in @(StallHostOutput).
+    -->
+    <ProjectReference Include="..\Transversals.GuestAgent.StallHost\Transversals.GuestAgent.StallHost.csproj"
+                      ReferenceOutputAssembly="false"
+                      OutputItemType="StallHostOutput" />
   </ItemGroup>
+
+  <!-- Copy the helper's output directory (its exe, dll, runtimeconfig, deps) to StallHost\ under the test output. -->
+  <Target Name="CopyStallHost" AfterTargets="Build">
+    <ItemGroup>
+      <StallHostFile Include="%(StallHostOutput.RootDir)%(StallHostOutput.Directory)*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(StallHostFile)" DestinationFolder="$(OutDir)StallHost" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

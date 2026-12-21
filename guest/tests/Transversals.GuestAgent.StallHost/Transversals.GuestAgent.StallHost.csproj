@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Test helper process for Transversals.GuestAgent.WindowsTests: shows WPF windows whose UI Automation
+    provider stalls, out of process. UI Automation calls from other client threads in the same process
+    block while one is stuck in an in-process provider call, so a stalling window cannot share the test
+    process. Like the WindowsTests project it is deliberately NOT part of Transversals.GuestAgent.sln;
+    the WindowsTests build builds it and copies it to its output (see that csproj).
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <UseWPF>true</UseWPF>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+</Project>
