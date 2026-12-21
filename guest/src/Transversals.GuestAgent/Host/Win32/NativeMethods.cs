@@ -243,6 +243,7 @@ internal static class NativeMethods
     internal const uint PW_RENDERFULLCONTENT = 0x00000002;
 
     internal const uint WM_SETTEXT = 0x000C;
+    internal const uint WM_GETTEXT = 0x000D;
     internal const uint WM_KEYDOWN = 0x0100;
     internal const uint WM_KEYUP = 0x0101;
     internal const uint WM_CHAR = 0x0102;
@@ -277,6 +278,10 @@ internal static class NativeMethods
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SendMessageTimeoutW")]
     internal static extern IntPtr SendMessageTimeoutString(
         IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SendMessageTimeoutW")]
+    internal static extern IntPtr SendMessageTimeoutBuffer(
+        IntPtr hWnd, uint Msg, IntPtr wParam, [Out] char[] lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
 
     [DllImport("user32.dll", SetLastError = true, EntryPoint = "SendMessageTimeoutW")]
     internal static extern IntPtr SendMessageTimeout(

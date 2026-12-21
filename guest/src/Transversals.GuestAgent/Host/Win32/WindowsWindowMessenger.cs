@@ -12,6 +12,7 @@ namespace Transversals.GuestAgent.Host.Win32;
 public sealed class WindowsWindowMessenger : IWindowMessenger
 {
     private const uint SendTimeoutMs = 5_000;
+    private const uint ReadBackTimeoutMs = 10_000;
     private const int MaxChildDepth = 64;
     private static readonly TimeSpan QueueBackoffStart = TimeSpan.FromMilliseconds(10);
     private static readonly TimeSpan QueueBackoffCap = TimeSpan.FromMilliseconds(100);
@@ -32,8 +33,66 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
     {
         ArgumentNullException.ThrowIfNull(text);
         IntPtr hwnd = new(handle);
-        if (SendMessageTimeoutString(hwnd, WM_SETTEXT, IntPtr.Zero, text, SMTO_ABORTIFHUNG, SendTimeoutMs, out _) == IntPtr.Zero)
-            throw SendFailure(Marshal.GetLastWin32Error(), "WM_SETTEXT", handle);
+        // Already hung: SMTO_ABORTIFHUNG would fail at once without delivering the text, so a read-back cannot
+        // confirm it and would only block for ReadBackTimeoutMs. Fail now with a timeout (still TIMEOUT).
+        if (IsHungAppWindow(hwnd))
+            throw new TimeoutException($"WM_SETTEXT to window {handle} not sent: the target is not responding (hung).");
+        SetTextTolerant(
+            () =>
+            {
+                if (SendMessageTimeoutString(hwnd, WM_SETTEXT, IntPtr.Zero, text, SMTO_ABORTIFHUNG, SendTimeoutMs, out _) == IntPtr.Zero)
+                    throw SendFailure(Marshal.GetLastWin32Error(), "WM_SETTEXT", handle);
+            },
+            () => ReadTextBack(hwnd, text.Length),
+            text);
+    }
+
+    // Some controls apply WM_SETTEXT but stall before acknowledging it, so the send times out. On timeout, read
+    // the text back: if it equals what was written (ordinal), the write succeeded. Otherwise the exception filter
+    // is false and the original TimeoutException propagates unchanged. Mirrors WindowsUiaBackend.SetValueTolerant.
+    // Internal for tests; must not call Win32 so it is callable on macOS.
+    internal static void SetTextTolerant(Action set, Func<string?> readBack, string expected)
+    {
+        try
+        {
+            set();
+        }
+        catch (TimeoutException) when (TextApplied(readBack, expected))
+        {
+        }
+    }
+
+    // Any read failure means "not confirmed".
+    private static bool TextApplied(Func<string?> readBack, string expected)
+    {
+        try
+        {
+            return string.Equals(readBack(), expected, StringComparison.Ordinal);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// One blocking WM_GETTEXT, or null if it fails. Flags 0, not SMTO_ABORTIFHUNG: during the stall that made
+    /// WM_SETTEXT time out, Windows flags the window hung and an ABORTIFHUNG send fails at once. Worst case is
+    /// SendTimeoutMs + ReadBackTimeoutMs (15 s), under the host's 30 s request limit.
+    /// </summary>
+    private static string? ReadTextBack(IntPtr hwnd, int expectedLength)
+    {
+        // One extra char so longer text reads back as a mismatch, plus the terminator. Not capped: settext
+        // input is already bounded upstream.
+        char[] buffer = new char[expectedLength + 2];
+        if (SendMessageTimeoutBuffer(hwnd, WM_GETTEXT, new IntPtr(buffer.Length), buffer, 0, ReadBackTimeoutMs, out IntPtr copied) ==
+            IntPtr.Zero)
+        {
+            return null;
+        }
+
+        int length = (int)Math.Clamp(copied.ToInt64(), 0, buffer.Length - 1);
+        return new string(buffer, 0, length);
     }
 
     public void TypeText(long handle, string text)

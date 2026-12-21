@@ -120,14 +120,32 @@ internal sealed class FakeWindowMessenger : IWindowMessenger
 
     public bool IsKnownKey(string key) => KnownKeys.Contains(key);
 
-    public void SetText(long handle, string text) => SetTexts.Add((handle, text));
+    /// <summary>When set, SetText, TypeText, SendChord, and Click throw it instead of recording the call.</summary>
+    public Exception? Failure { get; set; }
 
-    public void TypeText(long handle, string text) => TypedTexts.Add((handle, text));
+    public void SetText(long handle, string text)
+    {
+        if (Failure is not null) throw Failure;
+        SetTexts.Add((handle, text));
+    }
 
-    public void SendChord(long handle, IReadOnlyList<string> keys) => Chords.Add((handle, keys.ToArray()));
+    public void TypeText(long handle, string text)
+    {
+        if (Failure is not null) throw Failure;
+        TypedTexts.Add((handle, text));
+    }
 
-    public void Click(long handle, int? x, int? y, MouseButton button, bool isDouble) =>
+    public void SendChord(long handle, IReadOnlyList<string> keys)
+    {
+        if (Failure is not null) throw Failure;
+        Chords.Add((handle, keys.ToArray()));
+    }
+
+    public void Click(long handle, int? x, int? y, MouseButton button, bool isDouble)
+    {
+        if (Failure is not null) throw Failure;
         Clicks.Add((handle, x, y, button, isDouble));
+    }
 }
 
 internal sealed class StubSemanticBackend(SemanticNode root) : ISemanticBackend

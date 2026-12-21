@@ -86,6 +86,8 @@ public sealed class NdjsonProtocolHandler
             {
                 SemanticException semantic => semantic.Code,
                 JsonException => SemanticErrorCodes.InvalidRequest,
+                // A host command whose target did not respond in time (e.g. window_input to a stalled window).
+                TimeoutException => SemanticErrorCodes.Timeout,
                 _ => SemanticErrorCodes.BackendFailure,
             };
             object? details = error is SemanticAmbiguousException ambiguous

@@ -48,9 +48,17 @@ internal static class NativeApplicationWindow
         width: 320,
         height: 200);
 
-    private static IntPtr CreateWindow(string className, string title, uint style, int x, int y, int width, int height)
+    /// <summary>
+    /// A hidden window of a fresh class whose messages go to <paramref name="windowProc"/> (a function pointer
+    /// the caller keeps alive). The class name must be unique to this window procedure.
+    /// </summary>
+    public static IntPtr CreateHidden(string className, IntPtr windowProc) =>
+        CreateWindow(className, string.Empty, 0, 0, 0, 0, 0, windowProc);
+
+    private static IntPtr CreateWindow(
+        string className, string title, uint style, int x, int y, int width, int height, IntPtr? windowProc = null)
     {
-        EnsureClassRegistered(className);
+        EnsureClassRegistered(className, windowProc ?? DefaultWindowProc.Value);
 
         IntPtr handle = CreateWindowExW(
             0, className, title, style, x, y, width, height,
@@ -65,7 +73,7 @@ internal static class NativeApplicationWindow
         if (handle != IntPtr.Zero) DestroyWindow(handle);
     }
 
-    private static void EnsureClassRegistered(string className)
+    private static void EnsureClassRegistered(string className, IntPtr windowProc)
     {
         lock (RegistrationLock)
         {
@@ -73,7 +81,7 @@ internal static class NativeApplicationWindow
             WNDCLASSEX windowClass = new()
             {
                 cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
-                lpfnWndProc = DefaultWindowProc.Value,
+                lpfnWndProc = windowProc,
                 hInstance = GetModuleHandleW(null),
                 lpszClassName = className,
             };
