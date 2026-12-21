@@ -116,9 +116,10 @@ public sealed class SemanticSession
                 SemanticNode node = await FindAsync(locator, scope, cancellationToken).ConfigureAwait(false);
                 if (AssertionPasses(node, assertion)) return node;
             }
-            catch (SemanticNotFoundException)
+            catch (Exception error) when (error is SemanticNotFoundException or SemanticWindowUnreadableException)
             {
-                // Absence is an unmet condition while polling.
+                // Absence, or a matching window that is unreadable right now, is an unmet condition while
+                // polling. Other operation timeouts still fail the wait.
             }
 
             if (_clock.UtcNow >= deadline) throw new SemanticTimeoutException();

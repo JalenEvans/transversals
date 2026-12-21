@@ -41,7 +41,8 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             bool matchedWindow = false;
             // Threads already found hung this snapshot: their other windows are skipped without another ping.
             HashSet<uint> hungThreads = [];
-            // Set when a skipped window could have matched the scope, so NOT_FOUND can say so.
+            // Set when a skipped window could have matched the scope; an unmatched scope then fails as
+            // unreadable (TIMEOUT) rather than NOT_FOUND.
             bool unreadableCandidate = false;
 
             foreach (IntPtr hwnd in TopLevelWindowHandles(scope))
@@ -113,9 +114,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
 
             if (requiresWindowMatch && !matchedWindow)
             {
-                throw new SemanticNotFoundException(unreadableCandidate
-                    ? "No readable window matched the requested scope; some windows could not be read."
-                    : "No window matched the requested scope.");
+                // A skipped window could have matched: report TIMEOUT (unreadable), not NOT_FOUND (absent).
+                if (unreadableCandidate) throw new SemanticWindowUnreadableException();
+                throw new SemanticNotFoundException("No window matched the requested scope.");
             }
 
             if (scope.WindowLocator is not null)

@@ -34,23 +34,44 @@ public sealed class HungWindowSnapshotTests
         Assert.True(root.Truncation.OmittedNodesAtLeast >= 1);
     }
 
+    // The only window that could match is hung: that is a TIMEOUT (retry later), not a NOT_FOUND.
     [Fact]
-    public async Task Snapshot_scoped_to_a_hung_window_fails_quickly_as_not_found()
+    public async Task Snapshot_scoped_to_a_hung_window_handle_fails_quickly_as_timeout()
     {
         using StaWpfWindowHost hung = StaWpfWindowHost.Show(() => new UIElement[] { new Button { Content = "Hung" } });
         hung.Hang();
+
+        await AssertUnreadableAsync(new SemanticScope
+        {
+            ProcessId = Environment.ProcessId,
+            WindowHandle = hung.WindowHandle,
+        });
+    }
+
+    [Fact]
+    public async Task Snapshot_scoped_to_a_hung_windows_title_fails_quickly_as_timeout()
+    {
+        using StaWpfWindowHost hung = StaWpfWindowHost.Show(() => new UIElement[] { new Button { Content = "Hung" } });
+        hung.Hang();
+
+        await AssertUnreadableAsync(new SemanticScope
+        {
+            ProcessId = Environment.ProcessId,
+            WindowName = hung.Title,
+        });
+    }
+
+    private static async Task AssertUnreadableAsync(SemanticScope scope)
+    {
         IScopedSemanticBackend backend = new WindowsUiaBackend();
 
         Stopwatch clock = Stopwatch.StartNew();
-        SemanticNotFoundException error = await Assert.ThrowsAsync<SemanticNotFoundException>(() =>
-            backend.SnapshotAsync(
-                new SemanticScope { ProcessId = Environment.ProcessId, WindowHandle = hung.WindowHandle },
-                CancellationToken.None));
+        SemanticWindowUnreadableException error = await Assert.ThrowsAsync<SemanticWindowUnreadableException>(() =>
+            backend.SnapshotAsync(scope, CancellationToken.None));
         clock.Stop();
 
         Assert.True(clock.Elapsed < TimeBound, $"Snapshot took {clock.Elapsed.TotalSeconds:0.0} s.");
-        Assert.Equal(SemanticErrorCodes.NotFound, error.Code);
-        Assert.Equal("No readable window matched the requested scope; some windows could not be read.", error.Message);
+        Assert.Equal(SemanticErrorCodes.Timeout, error.Code);
     }
 
     // A hung window could not have matched a title it does not have, so the plain NOT_FOUND applies.

@@ -31,6 +31,22 @@ internal static class SemanticContract
         Activator.CreateInstance(RequireType(typeName), arguments)
         ?? throw new XunitException($"Could not construct {typeName}");
 
+    // For exception types whose trailing constructor parameters (e.g. an inner exception) are optional.
+    internal static Exception CreateException(string typeName, string message)
+    {
+        ConstructorInfo constructor = RequireType(typeName).GetConstructors()
+            .Where(candidate => candidate.GetParameters() is { Length: > 0 } parameters &&
+                                parameters[0].ParameterType == typeof(string) &&
+                                parameters.Skip(1).All(parameter => parameter.IsOptional))
+            .OrderBy(candidate => candidate.GetParameters().Length)
+            .FirstOrDefault()
+            ?? throw new XunitException($"{typeName} needs a public constructor taking (string message, ...optional).");
+        object?[] arguments = constructor.GetParameters()
+            .Select((parameter, index) => index == 0 ? message : parameter.DefaultValue)
+            .ToArray();
+        return (Exception)constructor.Invoke(arguments);
+    }
+
     internal static object Call(object target, string method, params object?[] arguments)
     {
         MethodInfo candidate = target.GetType().GetMethods()
@@ -95,6 +111,10 @@ public class BackendProxy : DispatchProxy
 {
     public object? Root { get; set; }
     public Exception? NextActionError { get; set; }
+
+    // Each snapshot call dequeues and fails with the next error; once empty, snapshots return Root.
+    public Queue<Exception> SnapshotErrors { get; } = new();
+    public int SnapshotCount { get; private set; }
     public List<(string Id, string Kind, string? Value)> Actions { get; } = [];
 
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
@@ -104,6 +124,15 @@ public class BackendProxy : DispatchProxy
 
         if (targetMethod.Name == "SnapshotAsync")
         {
+            SnapshotCount++;
+            if (SnapshotErrors.TryDequeue(out Exception? failure))
+            {
+                return typeof(Task).GetMethods()
+                    .Single(method => method.Name == nameof(Task.FromException) && method.IsGenericMethodDefinition)
+                    .MakeGenericMethod(targetMethod.ReturnType.GetGenericArguments().Single())
+                    .Invoke(null, [failure])!;
+            }
+
             Assert.NotNull(Root);
             return CompletedGenericTask(targetMethod.ReturnType, Root);
         }

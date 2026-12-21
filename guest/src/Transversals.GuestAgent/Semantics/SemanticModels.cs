@@ -193,6 +193,16 @@ public sealed class SemanticOperationTimeoutException : SemanticException
         : base(SemanticErrorCodes.Timeout, message, innerException) { }
 }
 
+// Every window that could match the scope was skipped as unreadable (hung or failing), so no match could
+// be confirmed (TIMEOUT). Unlike NOT_FOUND, a matching window may exist; waits treat it as "not met yet".
+public sealed class SemanticWindowUnreadableException : SemanticException
+{
+    public SemanticWindowUnreadableException(
+        string message = "No readable window matched the requested scope; some windows could not be read.",
+        Exception? innerException = null)
+        : base(SemanticErrorCodes.Timeout, message, innerException) { }
+}
+
 public sealed class SemanticAccessException : SemanticException
 {
     public SemanticAccessException(string message, Exception? innerException = null)
