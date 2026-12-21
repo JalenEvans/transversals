@@ -92,6 +92,13 @@ public interface IScopedSemanticBackend : ISemanticBackend
     Task<SemanticNode> SnapshotAsync(SemanticScope scope, CancellationToken cancellationToken);
 }
 
+// A backend that can re-read one element from the current snapshot live, without walking its children or
+// issuing a new id.
+public interface IRefreshableBackend : ISemanticBackend
+{
+    Task<SemanticNode> ReadAsync(string backendId, CancellationToken cancellationToken);
+}
+
 public interface ISemanticClock
 {
     DateTimeOffset UtcNow { get; }

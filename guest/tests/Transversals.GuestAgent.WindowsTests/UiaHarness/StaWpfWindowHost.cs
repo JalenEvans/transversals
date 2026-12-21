@@ -22,6 +22,7 @@ internal sealed class StaWpfWindowHost : IDisposable
     private readonly Dispatcher _dispatcher;
     private readonly Window _window;
     private readonly List<IntPtr> _nativeWindows = [];
+    private bool _windowClosed;
     private bool _released;
     private bool _disposed;
 
@@ -175,6 +176,16 @@ internal sealed class StaWpfWindowHost : IDisposable
         return handle.ToInt64();
     }
 
+    /// <summary>Runs <paramref name="action"/> on the window's STA thread and waits for it to finish.</summary>
+    public void Invoke(Action action) => _dispatcher.Invoke(action);
+
+    /// <summary>Closes the window on its STA thread, as a user would; <see cref="Dispose"/> then skips closing it.</summary>
+    public void CloseWindow()
+    {
+        _dispatcher.Invoke(_window.Close);
+        _windowClosed = true;
+    }
+
     /// <summary>Shows a second visible window owned by this one, on the same STA thread.</summary>
     public long ShowOwnedWindow(string title)
     {
@@ -218,7 +229,8 @@ internal sealed class StaWpfWindowHost : IDisposable
         {
             if (!_dispatcher.HasShutdownStarted)
             {
-                _dispatcher.Invoke(_window.Close, DispatcherPriority.Send, CancellationToken.None, ShutdownTimeout);
+                if (!_windowClosed)
+                    _dispatcher.Invoke(_window.Close, DispatcherPriority.Send, CancellationToken.None, ShutdownTimeout);
                 if (NativeOwnerHandle != 0 || _nativeWindows.Count > 0)
                 {
                     IntPtr nativeOwner = new(NativeOwnerHandle);

@@ -6,10 +6,12 @@ using static Transversals.GuestAgent.Host.Win32.NativeMethods;
 
 namespace Transversals.GuestAgent.Semantics;
 
-public sealed class WindowsUiaBackend : IScopedSemanticBackend
+public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBackend
 {
     private const int SelectionTraversalLimit = 1000;
-    private readonly Dictionary<string, AutomationElement> _elements = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RegisteredElement> _elements = new(StringComparer.Ordinal);
+    // Top-level window whose tree is being built; recorded on each element registered from it.
+    private IntPtr _buildingWindow;
     private long _generation;
     private int _sequence;
 
@@ -28,12 +30,13 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             _generation++;
             _sequence = 0;
             _elements.Clear();
+            _buildingWindow = IntPtr.Zero;
 
             AutomationElement desktop = AutomationElement.RootElement;
             int remaining = scope.MaxNodes;
             HashSet<string> truncationReasons = new(StringComparer.Ordinal);
             int omittedNodes = 0;
-            SemanticNode root = CreateNode(desktop);
+            SemanticNode root = CreateNode(desktop, isTopLevel: true);
             root.Role = "Desktop";
             remaining--;
             bool requiresWindowMatch = scope.ProcessId is not null ||
@@ -94,6 +97,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                         break;
                     }
 
+                    _buildingWindow = hwnd;
                     child = BuildTree(
                         window,
                         depth: 0,
@@ -158,11 +162,11 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     {
         ArgumentNullException.ThrowIfNull(action);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!_elements.TryGetValue(id, out AutomationElement? element))
-            throw new SemanticStaleReferenceException("The UI Automation element is not in the current snapshot.");
 
         try
         {
+            // Inside the try so a UIA timeout from the liveness check is translated (TIMEOUT).
+            AutomationElement element = LiveElement(id).Element;
             switch (action.Kind.Trim().ToLowerInvariant())
             {
                 case "invoke":
@@ -246,7 +250,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         if (remaining <= 0) return null;
         cancellationToken.ThrowIfCancellationRequested();
 
-        SemanticNode node = CreateNode(element);
+        SemanticNode node = CreateNode(element, isTopLevel: depth == 0);
         remaining--;
         using IEnumerator<AutomationElement> children = Children(element).GetEnumerator();
         if (depth >= maxDepth)
@@ -295,15 +299,100 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         return node;
     }
 
-    private SemanticNode CreateNode(AutomationElement element)
+    // Re-reads one element of the current snapshot: its current properties under the same id, no children,
+    // nothing registered.
+    public Task<SemanticNode> ReadAsync(string backendId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            // Inside the try so a UIA timeout from the liveness check is translated (TIMEOUT).
+            RegisteredElement registered = LiveElement(backendId);
+            SemanticNode node = ReadNode(registered.Element);
+            node.Id = backendId;
+            if (registered.IsDesktopRoot) node.Role = "Desktop"; // as in the snapshot
+            return Task.FromResult(node);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw Translate(error, "Could not read the UI Automation element.");
+        }
+    }
+
+    private SemanticNode CreateNode(AutomationElement element, bool isTopLevel = false)
+    {
+        SemanticNode node = ReadNode(element);
+        node.Id = $"uia-{_generation:x}-{_sequence++:x}-{Guid.NewGuid():N}";
+        _elements[node.Id] = new RegisteredElement(element, _buildingWindow, isTopLevel);
+        return node;
+    }
+
+    // An element registered by a snapshot: its top-level window (zero for the desktop root) and whether it is
+    // that window (or the desktop root) itself.
+    private sealed record RegisteredElement(AutomationElement Element, IntPtr Window, bool IsTopLevel)
+    {
+        public bool IsDesktopRoot => IsTopLevel && Window == IntPtr.Zero;
+    }
+
+    // Order: stale id -> window liveness -> detachment. UIA keeps answering for a cached element after it is
+    // removed from its parent or its window closes, so read/act would silently hit a ghost.
+    private RegisteredElement LiveElement(string backendId)
+    {
+        if (!_elements.TryGetValue(backendId, out RegisteredElement? registered))
+            throw new SemanticStaleReferenceException("The UI Automation element is not in the current snapshot.");
+        EnsureLive(registered);
+        return registered;
+    }
+
+    private static void EnsureLive(RegisteredElement registered)
+    {
+        if (registered.Window != IntPtr.Zero)
+        {
+            // Neither call sends a message, so both are safe on a hung window.
+            if (!IsWindow(registered.Window))
+                throw new SemanticElementUnavailableException("The UI Automation element's window has closed.");
+            // Fail fast instead of stalling 10-30 s in UIA (and again in the read or action that follows).
+            if (IsHungAppWindow(registered.Window))
+                throw new SemanticOperationTimeoutException("The UI Automation element's window is not responding.");
+        }
+
+        if (!registered.IsTopLevel) EnsureAttached(registered.Element);
+    }
+
+    // The element is still a child of its parent. FindFirst filters by the control view (the default cache
+    // request's TreeFilter); every registered element was found through the control view, so while attached it
+    // is among its raw parent's control-view children. Unexpected failures fail open (treated as attached),
+    // except a timeout, which propagates (translated to TIMEOUT by the caller).
+    private static void EnsureAttached(AutomationElement element)
+    {
+        AutomationElement? found;
+        try
+        {
+            AutomationElement? parent = TreeWalker.RawViewWalker.GetParent(element);
+            if (parent is null) return;
+            found = parent.FindFirst(
+                TreeScope.Children,
+                new PropertyCondition(AutomationElement.RuntimeIdProperty, element.GetRuntimeId()));
+        }
+        catch (ElementNotAvailableException error)
+        {
+            throw new SemanticElementUnavailableException("The UI Automation element is no longer available.", error);
+        }
+        catch (Exception error) when (error is not OperationCanceledException and not TimeoutException)
+        {
+            return;
+        }
+
+        if (found is null)
+            throw new SemanticElementUnavailableException("The UI Automation element is no longer in its window.");
+    }
+
+    // Reads an element's properties and capabilities into a node without an id; does not touch _elements.
+    private static SemanticNode ReadNode(AutomationElement element)
     {
         AutomationElement.AutomationElementInformation current = element.Current;
-        string id = $"uia-{_generation:x}-{_sequence++:x}-{Guid.NewGuid():N}";
-        _elements[id] = element;
-
         SemanticNode node = new()
         {
-            Id = id,
             Role = Role(current.ControlType),
             Name = EmptyToNull(current.Name),
             AutomationId = EmptyToNull(current.AutomationId),

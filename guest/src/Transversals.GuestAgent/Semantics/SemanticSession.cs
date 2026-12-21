@@ -105,19 +105,30 @@ public sealed class SemanticSession
         return node;
     }
 
-    public Task<SemanticNode> AssertAsync(
+    public async Task<SemanticNode> AssertAsync(
         string reference,
         SemanticAssertion assertion,
         CancellationToken cancellationToken)
     {
-        SemanticNode node = ResolveReference(reference).Node;
+        CurrentElement current = ResolveReference(reference);
+        SemanticNode node = current.Node;
+        if (_backend is IRefreshableBackend refreshable)
+        {
+            // Check the element as it is now (e.g. after a write earlier in the batch), not the snapshot clone.
+            // The live node keeps the original reference and id; the stored entry is left as is.
+            SemanticNode live = await refreshable.ReadAsync(current.BackendId, cancellationToken).ConfigureAwait(false);
+            node = live.ShallowCopy();
+            node.Id = current.Node.Id;
+            node.Reference = reference;
+        }
+
         if (!AssertionPasses(node, assertion))
         {
             throw new SemanticAssertionException(
                 $"Assertion on '{assertion.Property}' failed for element '{reference}'.");
         }
 
-        return Task.FromResult(node);
+        return node;
     }
 
     public Task<SemanticNode> WaitForAsync(
