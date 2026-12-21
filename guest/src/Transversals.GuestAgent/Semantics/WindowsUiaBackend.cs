@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
 using static Transversals.GuestAgent.Host.Win32.NativeMethods;
@@ -48,6 +49,14 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             foreach (IntPtr hwnd in TopLevelWindowHandles(scope))
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (IsGhostWindow(hwnd))
+                {
+                    unreadableCandidate |= CouldMatchScope(hwnd, scope);
+                    truncationReasons.Add("elementError");
+                    omittedNodes++;
+                    continue;
+                }
+
                 // UIA does not throw on a hung window; every call on it stalls for 10-30 s. Detect it up
                 // front with a cheap ping and skip it without touching UIA.
                 uint threadId = GetWindowThreadProcessId(hwnd, out _);
@@ -561,6 +570,37 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         char[] buffer = new char[1024];
         int length = InternalGetWindowText(hwnd, buffer, buffer.Length);
         return length <= 0 ? string.Empty : new string(buffer, 0, length);
+    }
+
+    // DWM shows a "Ghost" window, which belongs to dwm.exe's process, as the "(Not Responding)" stand-in
+    // for a hung window. It answers the ping, but it stands for an unreadable window, so it is skipped like
+    // a hung one. Its thread is dwm's, so it is not added to hungThreads. Both checks send no message to
+    // the window; the process check runs only for the rare "Ghost"-class window.
+    private static bool IsGhostWindow(IntPtr hwnd)
+    {
+        char[] buffer = new char[16];
+        int length = GetClassNameW(hwnd, buffer, buffer.Length);
+        if (length <= 0 || new string(buffer, 0, length) != "Ghost") return false;
+        GetWindowThreadProcessId(hwnd, out uint processId);
+        return processId != 0 && IsDwmProcess(processId);
+    }
+
+    // Whether a process id is the Desktop Window Manager (dwm.exe). Test seam: Windows tests replace it to
+    // treat their own "Ghost"-class window as DWM's, and must restore the default afterwards.
+    internal static Func<uint, bool> IsDwmProcess { get; set; } = IsDwmProcessDefault;
+
+    private static bool IsDwmProcessDefault(uint processId)
+    {
+        try
+        {
+            using Process process = Process.GetProcessById((int)processId);
+            return string.Equals(process.ProcessName, "dwm", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            // The process exited or cannot be inspected: not provably DWM.
+            return false;
+        }
     }
 
     private enum WindowResponse { Responsive, Hung, Closed }

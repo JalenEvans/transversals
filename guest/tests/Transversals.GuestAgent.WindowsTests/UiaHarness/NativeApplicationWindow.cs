@@ -4,13 +4,15 @@ using System.Runtime.InteropServices;
 namespace Transversals.GuestAgent.WindowsTests.UiaHarness;
 
 /// <summary>
-/// A raw Win32 window shaped like the hidden TApplication window Delphi/VCL apps use to own every form.
+/// Raw Win32 test windows: <see cref="Create()"/> is shaped like the hidden TApplication window Delphi/VCL
+/// apps use to own every form; <see cref="CreateTopLevel"/> is a normal visible window of any class name.
 /// Create and Destroy must run on the same thread, and that thread must pump messages (the STA harness
 /// thread does).
 /// </summary>
 internal static class NativeApplicationWindow
 {
     private const string ClassName = "TApplication";
+    private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
     private const uint WS_POPUP = 0x80000000;
     private const uint WS_VISIBLE = 0x10000000;
     private const uint WS_CLIPSIBLINGS = 0x04000000;
@@ -25,27 +27,36 @@ internal static class NativeApplicationWindow
         NativeLibrary.GetExport(NativeLibrary.Load("user32.dll"), "DefWindowProcW"));
 
     private static readonly object RegistrationLock = new();
-    private static bool _registered;
+    private static readonly HashSet<string> RegisteredClasses = new(StringComparer.Ordinal);
 
-    public static IntPtr Create()
+    public static IntPtr Create() => CreateWindow(
+        ClassName,
+        string.Empty,
+        WS_POPUP | WS_CAPTION | WS_CLIPSIBLINGS | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+        GetSystemMetrics(SM_CXSCREEN) / 2,
+        GetSystemMetrics(SM_CYSCREEN) / 2,
+        0,
+        0);
+
+    /// <summary>A responsive, visible, normally sized top-level window of the given class, on screen.</summary>
+    public static IntPtr CreateTopLevel(string className, string title) => CreateWindow(
+        className,
+        title,
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        x: 60,
+        y: 60,
+        width: 320,
+        height: 200);
+
+    private static IntPtr CreateWindow(string className, string title, uint style, int x, int y, int width, int height)
     {
-        EnsureClassRegistered();
+        EnsureClassRegistered(className);
 
         IntPtr handle = CreateWindowExW(
-            0,
-            ClassName,
-            string.Empty,
-            WS_POPUP | WS_CAPTION | WS_CLIPSIBLINGS | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-            GetSystemMetrics(SM_CXSCREEN) / 2,
-            GetSystemMetrics(SM_CYSCREEN) / 2,
-            0,
-            0,
-            IntPtr.Zero,
-            IntPtr.Zero,
-            GetModuleHandleW(null),
-            IntPtr.Zero);
+            0, className, title, style, x, y, width, height,
+            IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
         if (handle == IntPtr.Zero)
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateWindowEx failed for the native owner window.");
+            throw new Win32Exception(Marshal.GetLastWin32Error(), $"CreateWindowEx failed for class '{className}'.");
         return handle;
     }
 
@@ -54,21 +65,21 @@ internal static class NativeApplicationWindow
         if (handle != IntPtr.Zero) DestroyWindow(handle);
     }
 
-    private static void EnsureClassRegistered()
+    private static void EnsureClassRegistered(string className)
     {
         lock (RegistrationLock)
         {
-            if (_registered) return;
+            if (RegisteredClasses.Contains(className)) return;
             WNDCLASSEX windowClass = new()
             {
                 cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
                 lpfnWndProc = DefaultWindowProc.Value,
                 hInstance = GetModuleHandleW(null),
-                lpszClassName = ClassName,
+                lpszClassName = className,
             };
             if (RegisterClassExW(ref windowClass) == 0 && Marshal.GetLastWin32Error() != ERROR_CLASS_ALREADY_EXISTS)
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "RegisterClassEx failed for the native owner window.");
-            _registered = true;
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"RegisterClassEx failed for class '{className}'.");
+            RegisteredClasses.Add(className);
         }
     }
 

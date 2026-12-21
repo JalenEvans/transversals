@@ -21,6 +21,7 @@ internal sealed class StaWpfWindowHost : IDisposable
     private readonly Thread _thread;
     private readonly Dispatcher _dispatcher;
     private readonly Window _window;
+    private readonly List<IntPtr> _nativeWindows = [];
     private bool _released;
     private bool _disposed;
 
@@ -162,6 +163,18 @@ internal sealed class StaWpfWindowHost : IDisposable
         }
     }
 
+    /// <summary>
+    /// Shows a responsive, visible, normally sized native top-level window of the given Win32 class on the
+    /// same STA thread, destroyed on <see cref="Dispose"/>. Use class "Ghost" for DWM's "(Not Responding)"
+    /// stand-in window.
+    /// </summary>
+    public long ShowNativeWindow(string className, string title)
+    {
+        IntPtr handle = _dispatcher.Invoke(() => NativeApplicationWindow.CreateTopLevel(className, title));
+        _nativeWindows.Add(handle);
+        return handle.ToInt64();
+    }
+
     /// <summary>Shows a second visible window owned by this one, on the same STA thread.</summary>
     public long ShowOwnedWindow(string title)
     {
@@ -206,11 +219,16 @@ internal sealed class StaWpfWindowHost : IDisposable
             if (!_dispatcher.HasShutdownStarted)
             {
                 _dispatcher.Invoke(_window.Close, DispatcherPriority.Send, CancellationToken.None, ShutdownTimeout);
-                if (NativeOwnerHandle != 0)
+                if (NativeOwnerHandle != 0 || _nativeWindows.Count > 0)
                 {
                     IntPtr nativeOwner = new(NativeOwnerHandle);
+                    IntPtr[] nativeWindows = [.. _nativeWindows];
                     _dispatcher.Invoke(
-                        () => NativeApplicationWindow.Destroy(nativeOwner),
+                        () =>
+                        {
+                            foreach (IntPtr window in nativeWindows) NativeApplicationWindow.Destroy(window);
+                            NativeApplicationWindow.Destroy(nativeOwner);
+                        },
                         DispatcherPriority.Send,
                         CancellationToken.None,
                         ShutdownTimeout);
