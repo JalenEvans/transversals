@@ -30,6 +30,38 @@ public sealed class SemanticSession
         CancellationToken cancellationToken)
     {
         SemanticNode root = await RefreshAsync(scope, cancellationToken).ConfigureAwait(false);
+        if (root.Truncation?.Reasons.Contains("elementError") != true) return _resolver.Resolve(root, locator);
+
+        // The snapshot skipped elements it could not read, so a match (or its absence) is only as complete
+        // as that snapshot: say so on the result.
+        SemanticNode match;
+        try
+        {
+            match = _resolver.Resolve(root, locator);
+        }
+        catch (SemanticNotFoundException error)
+        {
+            throw new SemanticNotFoundException($"{error.Message.TrimEnd('.')}; some elements could not be read.");
+        }
+
+        return WithTruncation(match, root.Truncation);
+    }
+
+    // Shallow copy carrying the snapshot's truncation; the node behind the reference stays unchanged.
+    private static SemanticNode WithTruncation(SemanticNode source, SemanticTruncation truncation)
+    {
+        SemanticNode copy = source.ShallowCopy();
+        copy.Truncation = truncation;
+        return copy;
+    }
+
+    // assert/wait by locator resolve against a fresh snapshot without the find-only truncation warning.
+    private async Task<SemanticNode> ResolveFreshAsync(
+        SemanticLocator locator,
+        SemanticScope? scope,
+        CancellationToken cancellationToken)
+    {
+        SemanticNode root = await RefreshAsync(scope, cancellationToken).ConfigureAwait(false);
         return _resolver.Resolve(root, locator);
     }
 
@@ -63,7 +95,7 @@ public sealed class SemanticSession
         SemanticScope? scope,
         CancellationToken cancellationToken)
     {
-        SemanticNode node = await FindAsync(locator, scope, cancellationToken).ConfigureAwait(false);
+        SemanticNode node = await ResolveFreshAsync(locator, scope, cancellationToken).ConfigureAwait(false);
         if (!AssertionPasses(node, assertion))
         {
             throw new SemanticAssertionException(
@@ -113,7 +145,7 @@ public sealed class SemanticSession
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                SemanticNode node = await FindAsync(locator, scope, cancellationToken).ConfigureAwait(false);
+                SemanticNode node = await ResolveFreshAsync(locator, scope, cancellationToken).ConfigureAwait(false);
                 if (AssertionPasses(node, assertion)) return node;
             }
             catch (Exception error) when (error is SemanticNotFoundException or SemanticWindowUnreadableException)

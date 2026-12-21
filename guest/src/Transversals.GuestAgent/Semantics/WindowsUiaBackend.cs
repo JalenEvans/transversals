@@ -51,9 +51,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 cancellationToken.ThrowIfCancellationRequested();
                 if (IsGhostWindow(hwnd))
                 {
-                    unreadableCandidate |= CouldMatchScope(hwnd, scope);
-                    truncationReasons.Add("elementError");
-                    omittedNodes++;
+                    unreadableCandidate |= RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes);
                     continue;
                 }
 
@@ -65,9 +63,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 if (response == WindowResponse.Hung)
                 {
                     if (threadId != 0) hungThreads.Add(threadId);
-                    unreadableCandidate |= CouldMatchScope(hwnd, scope);
-                    truncationReasons.Add("elementError");
-                    omittedNodes++;
+                    unreadableCandidate |= RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes);
                     continue;
                 }
 
@@ -77,6 +73,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 int remainingBeforeWindow = remaining;
                 HashSet<string> windowReasons = new(StringComparer.Ordinal);
                 int windowOmittedNodes = 0;
+                // Set once UIA confirms the window matches the scope (by its UIA name, which can differ
+                // from the Win32 title), so a later failure is still reported.
+                bool scopeMatched = false;
                 try
                 {
                     AutomationElement window = AutomationElement.FromHandle(hwnd);
@@ -86,6 +85,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                     // taken as the root child whatever its UIA parent.
                     if (scope.WindowHandle is null && !IsDesktopChild(window, desktop)) continue;
                     if (!WindowMatches(window, scope)) continue;
+                    scopeMatched = true;
                     if (remaining <= 0)
                     {
                         matchedWindow = true;
@@ -109,9 +109,8 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                     // the window propagate to here, so the window is skipped once rather than per element.
                     // A skipped window does not count as matched.
                     remaining = remainingBeforeWindow;
-                    unreadableCandidate |= CouldMatchScope(hwnd, scope);
-                    truncationReasons.Add("elementError");
-                    omittedNodes++;
+                    unreadableCandidate |= RecordUnreadableWindow(
+                        hwnd, scope, truncationReasons, ref omittedNodes, knownMatch: scopeMatched);
                     continue;
                 }
 
@@ -563,6 +562,22 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     private static bool CouldMatchScope(IntPtr hwnd, SemanticScope scope) =>
         string.IsNullOrWhiteSpace(scope.WindowName) ||
         string.Equals(ReadTitleWithoutMessages(hwnd), scope.WindowName, StringComparison.OrdinalIgnoreCase);
+
+    // Records a skipped unreadable top-level window (Ghost, hung, or failed). It counts as elementError only
+    // if it could have matched the scope (knownMatch: UIA already confirmed it did); one that could not is
+    // skipped silently. Returns whether it could.
+    private static bool RecordUnreadableWindow(
+        IntPtr hwnd,
+        SemanticScope scope,
+        HashSet<string> truncationReasons,
+        ref int omittedNodes,
+        bool knownMatch = false)
+    {
+        if (!knownMatch && !CouldMatchScope(hwnd, scope)) return false;
+        truncationReasons.Add("elementError");
+        omittedNodes++;
+        return true;
+    }
 
     // InternalGetWindowText reads the stored title without sending WM_GETTEXT to the window.
     private static string ReadTitleWithoutMessages(IntPtr hwnd)

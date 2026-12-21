@@ -20,6 +20,15 @@ public sealed class SemanticNode
     public List<string> Capabilities { get; set; } = [];
     public List<SemanticNode> Children { get; set; } = [];
     public SemanticTruncation? Truncation { get; set; }
+
+    // Copies every field; Capabilities and Children get new lists holding the same items.
+    internal SemanticNode ShallowCopy()
+    {
+        SemanticNode copy = (SemanticNode)MemberwiseClone();
+        copy.Capabilities = [.. Capabilities];
+        copy.Children = [.. Children];
+        return copy;
+    }
 }
 
 public sealed class SemanticTruncation

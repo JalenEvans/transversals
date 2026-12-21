@@ -74,6 +74,28 @@ public sealed class HungWindowSnapshotTests
         Assert.Equal(SemanticErrorCodes.Timeout, error.Code);
     }
 
+    // A skipped window leaves no trace when it could not have matched the scope.
+    [Fact]
+    public async Task Snapshot_scoped_to_a_healthy_windows_title_ignores_a_hung_window_without_truncation()
+    {
+        using StaWpfWindowHost healthy = StaWpfWindowHost.Show(() => new UIElement[] { new Button { Content = "Healthy" } });
+        using StaWpfWindowHost hung = StaWpfWindowHost.Show(() => new UIElement[] { new Button { Content = "Hung" } });
+        hung.Hang();
+        IScopedSemanticBackend backend = new WindowsUiaBackend();
+
+        Stopwatch clock = Stopwatch.StartNew();
+        SemanticNode root = await backend.SnapshotAsync(
+            new SemanticScope { ProcessId = Environment.ProcessId, WindowName = healthy.Title },
+            CancellationToken.None);
+        clock.Stop();
+
+        Assert.True(clock.Elapsed < TimeBound, $"Snapshot took {clock.Elapsed.TotalSeconds:0.0} s.");
+        SemanticNode window = Assert.Single(root.Children);
+        Assert.Equal(healthy.WindowHandle, window.WindowHandle);
+        Assert.True(root.Truncation is null || !root.Truncation.Reasons.Contains("elementError"));
+        Assert.True(root.Truncation is null || root.Truncation.OmittedNodesAtLeast == 0);
+    }
+
     // A hung window could not have matched a title it does not have, so the plain NOT_FOUND applies.
     [Fact]
     public async Task Snapshot_scoped_to_a_name_no_hung_window_could_match_reports_plain_not_found()

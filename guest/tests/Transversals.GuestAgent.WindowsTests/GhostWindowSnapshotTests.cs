@@ -53,7 +53,7 @@ public sealed class GhostWindowSnapshotTests : IDisposable
         long ghostHandle = host.ShowNativeWindow(GhostClass, $"{host.Title} ghost");
 
         // Premise, checked against raw UIA: the Ghost-class window is a desktop child, so only the backend's
-        // class-name rule can keep it out of the snapshot.
+        // rule (Ghost class name plus a DWM-owned process) can keep it out of the snapshot.
         HashSet<long> rootChildHandles = await Task.Run(RawRootChildHandles);
         Assert.Contains(ghostHandle, rootChildHandles);
 
