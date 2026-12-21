@@ -170,6 +170,10 @@ internal static class NativeMethods
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     internal static extern int GetWindowTextW(IntPtr hWnd, char[] lpString, int nMaxCount);
 
+    // Reads the stored title without sending WM_GETTEXT, so it cannot block on a hung window.
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    internal static extern int InternalGetWindowText(IntPtr hWnd, char[] pString, int cchMaxCount);
+
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -201,10 +205,6 @@ internal static class NativeMethods
     }
 
     internal const uint GA_ROOT = 2;
-    internal const uint GW_OWNER = 4;
-
-    [DllImport("user32.dll")]
-    internal static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

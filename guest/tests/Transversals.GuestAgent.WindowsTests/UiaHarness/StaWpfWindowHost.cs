@@ -38,11 +38,39 @@ internal sealed class StaWpfWindowHost : IDisposable
     public string Title { get; }
 
     /// <summary>
+    /// Handle of the native TApplication-like owner window, or 0 when this host has none.
+    /// Created and destroyed on the STA thread.
+    /// </summary>
+    public long NativeOwnerHandle { get; private set; }
+
+    /// <summary>
+    /// Shows a normal WPF window owned by a raw Win32 window shaped like Delphi's hidden TApplication window
+    /// (visible, 0x0, untitled). <see cref="WindowHandle"/> is the owned window; the owner is
+    /// <see cref="NativeOwnerHandle"/>.
+    /// </summary>
+    public static StaWpfWindowHost ShowOwnedByNativeApplicationWindow()
+    {
+        long nativeOwner = 0;
+        StaWpfWindowHost host = Show(
+            () => new UIElement[] { new Button { Content = "Owned" } },
+            window =>
+            {
+                IntPtr owner = NativeApplicationWindow.Create();
+                Volatile.Write(ref nativeOwner, owner.ToInt64());
+                new WindowInteropHelper(window).Owner = owner;
+            });
+        host.NativeOwnerHandle = Volatile.Read(ref nativeOwner);
+        return host;
+    }
+
+    /// <summary>
     /// Shows a window whose content is a vertical stack of the elements <paramref name="createContent"/>
     /// returns. The factory runs on the STA thread, so it must create the WPF elements itself.
     /// Returns once the window has been shown and rendered.
     /// </summary>
-    public static StaWpfWindowHost Show(Func<IEnumerable<UIElement>> createContent)
+    public static StaWpfWindowHost Show(
+        Func<IEnumerable<UIElement>> createContent,
+        Action<Window>? configureWindow = null)
     {
         ArgumentNullException.ThrowIfNull(createContent);
         string title = $"Transversals UIA harness {Guid.NewGuid():N}";
@@ -69,6 +97,7 @@ internal sealed class StaWpfWindowHost : IDisposable
                     WindowStartupLocation = WindowStartupLocation.Manual,
                     ShowActivated = false,
                 };
+                configureWindow?.Invoke(window);
                 window.Show();
                 long handle = new WindowInteropHelper(window).Handle.ToInt64();
                 Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
@@ -177,6 +206,16 @@ internal sealed class StaWpfWindowHost : IDisposable
             if (!_dispatcher.HasShutdownStarted)
             {
                 _dispatcher.Invoke(_window.Close, DispatcherPriority.Send, CancellationToken.None, ShutdownTimeout);
+                if (NativeOwnerHandle != 0)
+                {
+                    IntPtr nativeOwner = new(NativeOwnerHandle);
+                    _dispatcher.Invoke(
+                        () => NativeApplicationWindow.Destroy(nativeOwner),
+                        DispatcherPriority.Send,
+                        CancellationToken.None,
+                        ShutdownTimeout);
+                }
+
                 _dispatcher.InvokeShutdown();
             }
         }

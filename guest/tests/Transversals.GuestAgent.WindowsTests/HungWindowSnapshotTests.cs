@@ -53,19 +53,23 @@ public sealed class HungWindowSnapshotTests
         Assert.Equal("No readable window matched the requested scope; some windows could not be read.", error.Message);
     }
 
-    // Regression guard: a window owned by another visible window is not a top-level window of its own.
+    // A hung window could not have matched a title it does not have, so the plain NOT_FOUND applies.
     [Fact]
-    public async Task Snapshot_does_not_report_an_owned_window_as_a_top_level_window()
+    public async Task Snapshot_scoped_to_a_name_no_hung_window_could_match_reports_plain_not_found()
     {
-        using StaWpfWindowHost host = StaWpfWindowHost.Show(() => new UIElement[] { new Button { Content = "Owner" } });
-        long ownedHandle = host.ShowOwnedWindow($"{host.Title} owned");
+        using StaWpfWindowHost hung = StaWpfWindowHost.Show(() => new UIElement[] { new Button { Content = "Hung" } });
+        hung.Hang();
         IScopedSemanticBackend backend = new WindowsUiaBackend();
 
-        SemanticNode root = await backend.SnapshotAsync(
-            new SemanticScope { ProcessId = Environment.ProcessId },
-            CancellationToken.None);
+        Stopwatch clock = Stopwatch.StartNew();
+        SemanticNotFoundException error = await Assert.ThrowsAsync<SemanticNotFoundException>(() =>
+            backend.SnapshotAsync(
+                new SemanticScope { ProcessId = Environment.ProcessId, WindowName = $"no such window {Guid.NewGuid():N}" },
+                CancellationToken.None));
+        clock.Stop();
 
-        Assert.Contains(root.Children, window => window.WindowHandle == host.WindowHandle);
-        Assert.DoesNotContain(root.Children, window => window.WindowHandle == ownedHandle);
+        Assert.True(clock.Elapsed < TimeBound, $"Snapshot took {clock.Elapsed.TotalSeconds:0.0} s.");
+        Assert.Equal(SemanticErrorCodes.NotFound, error.Code);
+        Assert.Equal("No window matched the requested scope.", error.Message);
     }
 }

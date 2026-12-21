@@ -41,6 +41,8 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             bool matchedWindow = false;
             // Threads already found hung this snapshot: their other windows are skipped without another ping.
             HashSet<uint> hungThreads = [];
+            // Set when a skipped window could have matched the scope, so NOT_FOUND can say so.
+            bool unreadableCandidate = false;
 
             foreach (IntPtr hwnd in TopLevelWindowHandles(scope))
             {
@@ -53,6 +55,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 if (response == WindowResponse.Hung)
                 {
                     if (threadId != 0) hungThreads.Add(threadId);
+                    unreadableCandidate |= CouldMatchScope(hwnd, scope);
                     truncationReasons.Add("elementError");
                     omittedNodes++;
                     continue;
@@ -69,6 +72,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                     AutomationElement window = AutomationElement.FromHandle(hwnd);
                     // Zero-area windows (e.g. Parallels prl_cc_* helpers) are not in UIA's control view.
                     if (IsEmpty(window.Current.BoundingRectangle)) continue;
+                    // A window UIA nests under another window is not top-level; the scoped handle is
+                    // taken as the root child whatever its UIA parent.
+                    if (scope.WindowHandle is null && !IsDesktopChild(window, desktop)) continue;
                     if (!WindowMatches(window, scope)) continue;
                     if (remaining <= 0)
                     {
@@ -93,6 +99,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                     // the window propagate to here, so the window is skipped once rather than per element.
                     // A skipped window does not count as matched.
                     remaining = remainingBeforeWindow;
+                    unreadableCandidate |= CouldMatchScope(hwnd, scope);
                     truncationReasons.Add("elementError");
                     omittedNodes++;
                     continue;
@@ -106,7 +113,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
 
             if (requiresWindowMatch && !matchedWindow)
             {
-                throw new SemanticNotFoundException(truncationReasons.Contains("elementError")
+                throw new SemanticNotFoundException(unreadableCandidate
                     ? "No readable window matched the requested scope; some windows could not be read."
                     : "No window matched the requested scope.");
             }
@@ -495,8 +502,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         }
     }
 
-    // Top-level windows in Z-order, filtered with Win32 only (no UIA, no messages) to match UIA's
-    // control-view desktop children. A scoped handle is considered alone, under the same filters.
+    // Candidate top-level windows in Z-order, prefiltered with Win32 only (no UIA, no messages). Whether a
+    // candidate is a UIA desktop child is decided later, after the ping. A scoped handle is considered
+    // alone: any visible root window, owned or not.
     private static List<IntPtr> TopLevelWindowHandles(SemanticScope scope)
     {
         List<IntPtr> handles = [];
@@ -524,15 +532,34 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     private static bool IsCandidate(IntPtr hwnd, SemanticScope scope)
     {
         if (!IsWindowVisible(hwnd) || IsCloaked(hwnd)) return false;
-        // A window owned by a visible window is that window's child in UIA, not a top-level window.
-        IntPtr owner = GetWindow(hwnd, GW_OWNER);
-        if (owner != IntPtr.Zero && IsWindowVisible(owner)) return false;
         if (scope.ProcessId is int processId)
         {
             GetWindowThreadProcessId(hwnd, out uint windowProcessId);
             if (windowProcessId != (uint)processId) return false;
         }
         return true;
+    }
+
+    // UIA's own top-level rule: the window is a control-view child of the desktop. Ownership alone does
+    // not decide it (e.g. VCL forms owned by the 0x0 TApplication window are still desktop children).
+    private static bool IsDesktopChild(AutomationElement window, AutomationElement desktop)
+    {
+        AutomationElement? parent = TreeWalker.ControlViewWalker.GetParent(window);
+        return parent is not null && Automation.Compare(parent, desktop);
+    }
+
+    // Whether a skipped (unread) window could have satisfied the scope, using Win32 only so it is safe on
+    // a hung window. ProcessId is already prefiltered, and a scoped handle is the window itself.
+    private static bool CouldMatchScope(IntPtr hwnd, SemanticScope scope) =>
+        string.IsNullOrWhiteSpace(scope.WindowName) ||
+        string.Equals(ReadTitleWithoutMessages(hwnd), scope.WindowName, StringComparison.OrdinalIgnoreCase);
+
+    // InternalGetWindowText reads the stored title without sending WM_GETTEXT to the window.
+    private static string ReadTitleWithoutMessages(IntPtr hwnd)
+    {
+        char[] buffer = new char[1024];
+        int length = InternalGetWindowText(hwnd, buffer, buffer.Length);
+        return length <= 0 ? string.Empty : new string(buffer, 0, length);
     }
 
     private enum WindowResponse { Responsive, Hung, Closed }
