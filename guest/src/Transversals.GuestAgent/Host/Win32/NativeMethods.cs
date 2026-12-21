@@ -201,6 +201,10 @@ internal static class NativeMethods
     }
 
     internal const uint GA_ROOT = 2;
+    internal const uint GW_OWNER = 4;
+
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -252,6 +256,8 @@ internal static class NativeMethods
     internal const uint MK_LBUTTON = 0x0001;
     internal const uint MK_RBUTTON = 0x0002;
 
+    internal const uint WM_NULL = 0x0000;
+    internal const uint SMTO_BLOCK = 0x0001;
     internal const uint SMTO_ABORTIFHUNG = 0x0002;
     internal const uint MAPVK_VK_TO_VSC = 0;
     internal const int ERROR_TIMEOUT = 1460;
@@ -269,11 +275,18 @@ internal static class NativeMethods
     internal static extern IntPtr SendMessageTimeoutString(
         IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
 
+    [DllImport("user32.dll", SetLastError = true, EntryPoint = "SendMessageTimeoutW")]
+    internal static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
     [DllImport("user32.dll")]
     internal static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
 
     [DllImport("dwmapi.dll")]
     internal static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    internal static bool IsCloaked(IntPtr hwnd) =>
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
 
     // ---------- job objects ----------
 

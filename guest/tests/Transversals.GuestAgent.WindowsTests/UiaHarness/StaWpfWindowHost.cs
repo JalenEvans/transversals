@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using Transversals.GuestAgent.Host.Win32;
 
 namespace Transversals.GuestAgent.WindowsTests.UiaHarness;
 
@@ -19,6 +21,7 @@ internal sealed class StaWpfWindowHost : IDisposable
     private readonly Thread _thread;
     private readonly Dispatcher _dispatcher;
     private readonly Window _window;
+    private bool _released;
     private bool _disposed;
 
     private StaWpfWindowHost(Thread thread, Dispatcher dispatcher, Window window, long windowHandle, string title)
@@ -103,10 +106,71 @@ internal sealed class StaWpfWindowHost : IDisposable
         return new StaWpfWindowHost(thread, dispatcher, shown, windowHandle, title);
     }
 
+    /// <summary>
+    /// Blocks this window's dispatcher thread until <see cref="Dispose"/> (or a ~30 s cap), so the window
+    /// stops answering messages, like a hung application. Returns once SendMessageTimeout(WM_NULL) to the
+    /// window fails, i.e. the window is demonstrably unresponsive.
+    /// </summary>
+    public void Hang()
+    {
+        // Busy-spin: on an STA thread, WaitHandle waits and Thread.Sleep both pump COM/sent messages inside
+        // the CLR, which would keep the window answering WM_NULL. Thread.SpinWait does not pump.
+        _dispatcher.BeginInvoke(
+            DispatcherPriority.Send,
+            () =>
+            {
+                Stopwatch clock = Stopwatch.StartNew();
+                while (!Volatile.Read(ref _released) && clock.Elapsed < TimeSpan.FromSeconds(30))
+                    Thread.SpinWait(10_000);
+            });
+
+        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (IsResponsive(WindowHandle))
+        {
+            if (DateTime.UtcNow > deadline)
+                throw new TimeoutException("The harness window never became unresponsive.");
+            Thread.Sleep(50);
+        }
+    }
+
+    /// <summary>Shows a second visible window owned by this one, on the same STA thread.</summary>
+    public long ShowOwnedWindow(string title)
+    {
+        return _dispatcher.Invoke(() =>
+        {
+            Window owned = new()
+            {
+                Title = title,
+                Owner = _window,
+                Width = 200,
+                Height = 120,
+                Left = 20,
+                Top = 20,
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                ShowActivated = false,
+            };
+            owned.Show();
+            return new WindowInteropHelper(owned).Handle.ToInt64();
+        });
+    }
+
+    private static bool IsResponsive(long handle) =>
+        NativeMethods.SendMessageTimeout(
+            new IntPtr(handle),
+            NativeMethods.WM_NULL,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            NativeMethods.SMTO_ABORTIFHUNG | NativeMethods.SMTO_BLOCK,
+            200,
+            out _) != IntPtr.Zero;
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+
+        // Unblock a hung dispatcher first so the shutdown below can run.
+        Volatile.Write(ref _released, true);
 
         try
         {

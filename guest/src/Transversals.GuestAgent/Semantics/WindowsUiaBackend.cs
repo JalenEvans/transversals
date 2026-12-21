@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
+using static Transversals.GuestAgent.Host.Win32.NativeMethods;
 
 namespace Transversals.GuestAgent.Semantics;
 
@@ -37,14 +39,25 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                                        scope.WindowHandle is not null ||
                                        !string.IsNullOrWhiteSpace(scope.WindowName);
             bool matchedWindow = false;
+            // Threads already found hung this snapshot: their other windows are skipped without another ping.
+            HashSet<uint> hungThreads = [];
 
-            using IEnumerator<AutomationElement> windows = Children(desktop).GetEnumerator();
-            // A failure (including a timeout) while walking the desktop stops the walk; windows already
-            // built are kept.
-            while (TryMoveNext(windows, IsSkippableElementError, truncationReasons))
+            foreach (IntPtr hwnd in TopLevelWindowHandles(scope))
             {
-                AutomationElement window = windows.Current;
                 cancellationToken.ThrowIfCancellationRequested();
+                // UIA does not throw on a hung window; every call on it stalls for 10-30 s. Detect it up
+                // front with a cheap ping and skip it without touching UIA.
+                uint threadId = GetWindowThreadProcessId(hwnd, out _);
+                WindowResponse response = hungThreads.Contains(threadId) ? WindowResponse.Hung : Ping(hwnd);
+                if (response == WindowResponse.Closed) continue;
+                if (response == WindowResponse.Hung)
+                {
+                    if (threadId != 0) hungThreads.Add(threadId);
+                    truncationReasons.Add("elementError");
+                    omittedNodes++;
+                    continue;
+                }
+
                 SemanticNode? child;
                 // The window is built against its own budget and truncation state, committed only if it
                 // succeeds, so a skipped window neither starves later windows nor leaves stale reasons.
@@ -53,6 +66,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 int windowOmittedNodes = 0;
                 try
                 {
+                    AutomationElement window = AutomationElement.FromHandle(hwnd);
+                    // Zero-area windows (e.g. Parallels prl_cc_* helpers) are not in UIA's control view.
+                    if (IsEmpty(window.Current.BoundingRectangle)) continue;
                     if (!WindowMatches(window, scope)) continue;
                     if (remaining <= 0)
                     {
@@ -73,8 +89,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
                 }
                 catch (Exception error) when (IsSkippableElementError(error))
                 {
-                    // Timeouts inside the window propagate to here, so a hung window costs one timeout,
-                    // not one per element. A skipped window does not count as matched.
+                    // Covers a window that vanished or failed after the ping. Genuine UIA timeouts inside
+                    // the window propagate to here, so the window is skipped once rather than per element.
+                    // A skipped window does not count as matched.
                     remaining = remainingBeforeWindow;
                     truncationReasons.Add("elementError");
                     omittedNodes++;
@@ -218,7 +235,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
         using IEnumerator<AutomationElement> children = Children(element).GetEnumerator();
         if (depth >= maxDepth)
         {
-            if (TryMoveNext(children, IsSkippableWithinWindow, truncationReasons))
+            if (TryMoveNext(children, truncationReasons))
             {
                 truncationReasons.Add("maxDepth");
                 omittedNodes++;
@@ -226,7 +243,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
             return node;
         }
 
-        while (TryMoveNext(children, IsSkippableWithinWindow, truncationReasons))
+        while (TryMoveNext(children, truncationReasons))
         {
             if (remaining <= 0)
             {
@@ -456,30 +473,92 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend
     private static bool IsSkippableElementError(Exception error) =>
         error is InvalidOperationException or COMException or TimeoutException or ElementNotAvailableException;
 
-    // Within a window, a timeout (~10s each) is not skipped per element: it propagates so the whole
-    // top-level window is skipped once, keeping a hung window from stacking timeouts past the host's
-    // request limit.
+    // Within a window, a UIA timeout (~10s each) is not skipped per element: it propagates so the whole
+    // top-level window is skipped once, keeping it from stacking timeouts past the host's request limit.
+    // (A hung window is caught earlier by Ping; this covers genuine UIA provider timeouts.)
     private static bool IsSkippableWithinWindow(Exception error) =>
         IsSkippableElementError(error) && error is not TimeoutException;
 
     // Advances a child walk. If the walk itself fails with a skippable error, stops walking this parent
     // and records it; children already built are kept. omittedNodes is not incremented: no node is
     // known to exist past the failure, and the count must stay a lower bound.
-    private static bool TryMoveNext(
-        IEnumerator<AutomationElement> children,
-        Func<Exception, bool> isSkippable,
-        HashSet<string> truncationReasons)
+    private static bool TryMoveNext(IEnumerator<AutomationElement> children, HashSet<string> truncationReasons)
     {
         try
         {
             return children.MoveNext();
         }
-        catch (Exception error) when (isSkippable(error))
+        catch (Exception error) when (IsSkippableWithinWindow(error))
         {
             truncationReasons.Add("elementError");
             return false;
         }
     }
+
+    // Top-level windows in Z-order, filtered with Win32 only (no UIA, no messages) to match UIA's
+    // control-view desktop children. A scoped handle is considered alone, under the same filters.
+    private static List<IntPtr> TopLevelWindowHandles(SemanticScope scope)
+    {
+        List<IntPtr> handles = [];
+        if (scope.WindowHandle is long handle)
+        {
+            IntPtr hwnd = new(handle);
+            if (IsWindow(hwnd) && GetAncestor(hwnd, GA_ROOT) == hwnd && IsCandidate(hwnd, scope))
+                handles.Add(hwnd);
+            return handles;
+        }
+
+        bool Visit(IntPtr hwnd, IntPtr _)
+        {
+            if (IsCandidate(hwnd, scope)) handles.Add(hwnd);
+            return true;
+        }
+
+        EnumWindowsProc callback = Visit;
+        if (!EnumWindows(callback, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed.");
+        GC.KeepAlive(callback);
+        return handles;
+    }
+
+    private static bool IsCandidate(IntPtr hwnd, SemanticScope scope)
+    {
+        if (!IsWindowVisible(hwnd) || IsCloaked(hwnd)) return false;
+        // A window owned by a visible window is that window's child in UIA, not a top-level window.
+        IntPtr owner = GetWindow(hwnd, GW_OWNER);
+        if (owner != IntPtr.Zero && IsWindowVisible(owner)) return false;
+        if (scope.ProcessId is int processId)
+        {
+            GetWindowThreadProcessId(hwnd, out uint windowProcessId);
+            if (windowProcessId != (uint)processId) return false;
+        }
+        return true;
+    }
+
+    private enum WindowResponse { Responsive, Hung, Closed }
+
+    // WM_NULL fails fast on a hung window: within 500 ms, or at once if Windows already flags it hung.
+    private const uint PingTimeoutMs = 500;
+
+    private static WindowResponse Ping(IntPtr hwnd)
+    {
+        if (SendMessageTimeout(
+                hwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG | SMTO_BLOCK, PingTimeoutMs, out _) !=
+            IntPtr.Zero)
+        {
+            return WindowResponse.Responsive;
+        }
+
+        int error = Marshal.GetLastWin32Error();
+        // On a window already flagged hung, SMTO_ABORTIFHUNG can fail with last error 0.
+        if (error == ERROR_TIMEOUT || IsHungAppWindow(hwnd)) return WindowResponse.Hung;
+        if (!IsWindow(hwnd)) return WindowResponse.Closed;
+        // Any other failure (e.g. UIPI access denied on an elevated window) is not a hang; let UIA try,
+        // under the window-level error catch.
+        return WindowResponse.Responsive;
+    }
+
+    private static bool IsEmpty(System.Windows.Rect rect) => rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0;
 
     private static IEnumerable<AutomationElement> Children(AutomationElement parent)
     {
