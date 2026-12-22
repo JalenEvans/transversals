@@ -405,7 +405,8 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     {
         SemanticNode node = ReadNode(element);
         node.Id = build.NextId();
-        build.Elements[node.Id] = new RegisteredElement(element, build.Window, isTopLevel);
+        build.Elements[node.Id] = new RegisteredElement(
+            element, build.Window, isTopLevel, new IntPtr(node.WindowHandle ?? 0));
         return node;
     }
 
@@ -534,7 +535,8 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
 
     // An element registered by a snapshot: its top-level window (zero for the desktop root) and whether it is
     // that window (or the desktop root) itself.
-    private sealed record RegisteredElement(AutomationElement Element, IntPtr Window, bool IsTopLevel)
+    // OwnHandle: the element's own HWND when it is window-backed (e.g. a WinForms/VCL control), else zero.
+    private sealed record RegisteredElement(AutomationElement Element, IntPtr Window, bool IsTopLevel, IntPtr OwnHandle)
     {
         public bool IsDesktopRoot => IsTopLevel && Window == IntPtr.Zero;
     }
@@ -561,6 +563,11 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             if (IsHungAppWindow(registered.Window))
                 throw new SemanticOperationTimeoutException("The UI Automation element's window is not responding.");
         }
+
+        // A window-backed control the app destroyed while its top-level window stays open. UIA's stale proxy
+        // does not report this consistently (an action can fail with a generic error), so check the HWND.
+        if (registered.OwnHandle != IntPtr.Zero && !IsWindow(registered.OwnHandle))
+            throw new SemanticElementUnavailableException("The UI Automation element's control has been destroyed.");
     }
 
     // The element is still a child of its parent (top-level window and desktop nodes are not checked).

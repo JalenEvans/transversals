@@ -55,6 +55,18 @@ internal static class NativeApplicationWindow
     public static IntPtr CreateHidden(string className, IntPtr windowProc) =>
         CreateWindow(className, string.Empty, 0, 0, 0, 0, 0, windowProc);
 
+    /// <summary>A visible push button (system BUTTON class) as a child window of <paramref name="parent"/>.</summary>
+    public static IntPtr CreateChildButton(IntPtr parent, string text)
+    {
+        const uint WS_CHILD = 0x40000000;
+        IntPtr handle = CreateWindowExW(
+            0, "BUTTON", text, WS_CHILD | WS_VISIBLE, 20, 20, 120, 32,
+            parent, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
+        if (handle == IntPtr.Zero)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateWindowEx failed for the child button.");
+        return handle;
+    }
+
     private static IntPtr CreateWindow(
         string className, string title, uint style, int x, int y, int width, int height, IntPtr? windowProc = null)
     {

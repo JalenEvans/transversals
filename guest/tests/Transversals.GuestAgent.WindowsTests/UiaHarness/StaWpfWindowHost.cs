@@ -176,6 +176,14 @@ internal sealed class StaWpfWindowHost : IDisposable
         return handle.ToInt64();
     }
 
+    /// <summary>Creates a visible native BUTTON child of a native window from <see cref="ShowNativeWindow"/>.</summary>
+    public long ShowNativeButton(long parentHandle, string text) =>
+        _dispatcher.Invoke(() => NativeApplicationWindow.CreateChildButton(new IntPtr(parentHandle), text)).ToInt64();
+
+    /// <summary>Destroys a native window on its creating (STA) thread, as an app disposing a control does.</summary>
+    public void DestroyNativeWindow(long handle) =>
+        _dispatcher.Invoke(() => NativeApplicationWindow.Destroy(new IntPtr(handle)));
+
     /// <summary>Runs <paramref name="action"/> on the window's STA thread and waits for it to finish.</summary>
     public void Invoke(Action action) => _dispatcher.Invoke(action);
 
