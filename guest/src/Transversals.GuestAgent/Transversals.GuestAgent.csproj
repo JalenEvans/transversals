@@ -30,5 +30,12 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" PrivateAssets="all" />
     <PackageReference Include="Interop.UIAutomationClient" Version="10.19041.0" />
+    <!--
+      The SDK adds this package implicitly only when single-file/trim analyzers are on, which happens only
+      in the win-arm64 publish configuration above. Referencing it explicitly (same version the SDK picks)
+      gives plain restore/build and the RID publish restore one identical dependency graph, so a single
+      locked packages.lock.json satisfies both. Build-time tooling only; it never flows to consumers.
+    -->
+    <PackageReference Include="Microsoft.NET.ILLink.Tasks" Version="8.0.28" PrivateAssets="all" />
   </ItemGroup>
 </Project>
