@@ -128,6 +128,51 @@ describe("SemanticAgentClient lifecycle", () => {
     }
   });
 
+  // A wait whose target stopped answering is a TIMEOUT that says why, not an ASSERTION_TIMEOUT.
+  it.each([
+    { reason: "wait_target_unresponsive", lastObserved: "Connecting" },
+    { reason: "wait_target_unresponsive" },
+  ])("passes TIMEOUT details %j through intact without invalidating the child", async (details) => {
+    const relay = fakeRelay(`error-details:TIMEOUT:${JSON.stringify(details)}`);
+    const client = new SemanticAgentClient("test-vm", "guest-agent", relay.spawnProcess);
+
+    try {
+      const error = await settleWithin(client.execute(snapshot)).catch((reason: unknown) => reason);
+
+      expect(error).toMatchObject({ code: "TIMEOUT", commandIndex: 0 });
+      expect((error as { details?: unknown }).details).toEqual(details);
+      expect(relay.spawned).toHaveBeenCalledTimes(1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  // Strict validation: only known keys and types, and details only on the code that defines them.
+  it.each([
+    ["an unknown reason", "TIMEOUT", { reason: "something_else" }],
+    ["the superseded reason without the wait prefix", "TIMEOUT", { reason: "target_unresponsive" }],
+    ["the input reason, which belongs to a later chunk", "TIMEOUT", { reason: "input_target_unresponsive" }],
+    ["a missing reason", "TIMEOUT", { lastObserved: "Connecting" }],
+    ["an extra key", "TIMEOUT", { reason: "wait_target_unresponsive", extra: 1 }],
+    ["a non-string lastObserved", "TIMEOUT", { reason: "wait_target_unresponsive", lastObserved: 5 }],
+    ["candidates on a TIMEOUT", "TIMEOUT", { candidates: [{ role: "Button" }] }],
+    ["non-object details", "TIMEOUT", "wait_target_unresponsive"],
+    ["timeout details on another code", "NOT_FOUND", { reason: "wait_target_unresponsive" }],
+    ["timeout details on an assertion timeout", "ASSERTION_TIMEOUT", { reason: "wait_target_unresponsive" }],
+  ])("treats %s as malformed error details", async (_label, code, details) => {
+    const relay = fakeRelay(`error-details:${code}:${JSON.stringify(details)}`, "ok");
+    const client = new SemanticAgentClient("test-vm", "guest-agent", relay.spawnProcess);
+
+    try {
+      await expect(settleWithin(client.execute(snapshot))).rejects.toMatchObject({
+        code: "UPSTREAM_ERROR",
+        message: "Semantic agent returned malformed error details",
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("close rejects active and queued work without spawning again and remains closed", async () => {
     const relay = fakeRelay("hang", "ok");
     const client = new SemanticAgentClient("test-vm", "guest-agent", relay.spawnProcess);

@@ -102,9 +102,19 @@ export type SemanticNode = {
   truncation?: SemanticSnapshotTruncation;
 };
 
-export type SemanticErrorDetails = {
+export type SemanticAmbiguousDetails = {
   candidates: SemanticCandidateSummary[];
 };
+
+/** TIMEOUT from a wait whose last poll could not read the target (the condition was never checked then). */
+export type SemanticWaitTargetUnresponsiveDetails = {
+  reason: "wait_target_unresponsive";
+  /** The asserted property's value from the last poll that could read it; absent if none did (or a password). */
+  lastObserved?: string;
+};
+
+/** Structured error details; each code accepts only its own shapes (see parseGuestErrorDetails). */
+export type SemanticErrorDetails = SemanticAmbiguousDetails | SemanticWaitTargetUnresponsiveDetails;
 
 export type SemanticScrollDirection =
   | "up"
@@ -632,16 +642,42 @@ function safeGuestMessage(message: string): string {
   return normalized.slice(0, 1_024) || "Semantic agent operation failed";
 }
 
+// Strict, per code: unknown keys, wrong types, an unknown reason, or details on a code that defines none are all
+// malformed (undefined), which the caller treats as a protocol failure. TIMEOUT details are dispatched by reason,
+// so later reasons (and their extra keys) add a case here.
 function parseGuestErrorDetails(
   code: string,
   value: unknown,
 ): SemanticErrorDetails | undefined {
-  if (value === undefined) return undefined;
-  if (code !== "AMBIGUOUS_MATCH" || !isRecord(value)) return undefined;
+  if (value === undefined || !isRecord(value)) return undefined;
+  switch (code) {
+    case "AMBIGUOUS_MATCH":
+      return parseAmbiguousDetails(value);
+    case "TIMEOUT":
+      return parseTimeoutDetails(value);
+    default:
+      return undefined;
+  }
+}
+
+function parseTimeoutDetails(value: Record<string, unknown>): SemanticErrorDetails | undefined {
+  switch (value.reason) {
+    case "wait_target_unresponsive":
+      if (!hasOnlyKeys(value, ["reason", "lastObserved"])) return undefined;
+      if (value.lastObserved !== undefined && typeof value.lastObserved !== "string") return undefined;
+      return {
+        reason: "wait_target_unresponsive",
+        ...(value.lastObserved === undefined ? {} : { lastObserved: value.lastObserved }),
+      };
+    default:
+      return undefined;
+  }
+}
+
+function parseAmbiguousDetails(value: Record<string, unknown>): SemanticAmbiguousDetails | undefined {
   if (!hasOnlyKeys(value, ["candidates"]) ||
       !Array.isArray(value.candidates) || value.candidates.length < 1 ||
       value.candidates.length > MAX_AMBIGUOUS_CANDIDATES) return undefined;
-
   const candidates: SemanticCandidateSummary[] = [];
   for (const valueCandidate of value.candidates) {
     if (!isRecord(valueCandidate) || typeof valueCandidate.role !== "string" ||

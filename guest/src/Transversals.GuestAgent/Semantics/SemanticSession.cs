@@ -151,21 +151,39 @@ public sealed class SemanticSession
         if (pollInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(pollInterval));
 
         DateTimeOffset deadline = _clock.UtcNow + timeout;
+        // The asserted property's value from the most recent poll that read the target (null for a password field).
+        string? lastObserved = null;
+        bool lastPollUnreadable = false;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 SemanticNode node = await ResolveFreshAsync(locator, scope, cancellationToken).ConfigureAwait(false);
-                if (AssertionPasses(node, assertion)) return node;
+                lastPollUnreadable = false;
+                string? value = AssertedValue(node, assertion);
+                lastObserved = node.IsPassword ? null : value;
+                if (AssertionPasses(value, assertion)) return node;
             }
-            catch (Exception error) when (error is SemanticNotFoundException or SemanticWindowUnreadableException)
+            catch (SemanticNotFoundException)
             {
-                // Absence, or a matching window that is unreadable right now, is an unmet condition while
-                // polling. Other operation timeouts still fail the wait.
+                // Absence is an unmet condition while polling.
+                lastPollUnreadable = false;
+            }
+            catch (SemanticWindowUnreadableException)
+            {
+                // A matching window that is unreadable right now may recover: keep polling. Other operation
+                // timeouts (and ELEVATED_TARGET) still fail the wait at once.
+                lastPollUnreadable = true;
             }
 
-            if (_clock.UtcNow >= deadline) throw new SemanticTimeoutException();
+            if (_clock.UtcNow >= deadline)
+            {
+                // The last poll could not look at the target, so the condition was not seen to fail: TIMEOUT with
+                // what was last seen, not ASSERTION_TIMEOUT.
+                if (lastPollUnreadable) throw TargetUnresponsive(lastObserved);
+                throw new SemanticTimeoutException();
+            }
 
             TimeSpan remaining = deadline - _clock.UtcNow;
             await _clock.DelayAsync(
@@ -210,6 +228,7 @@ public sealed class SemanticSession
             Text = source.Text,
             Capabilities = [.. source.Capabilities],
             Truncation = source.Truncation,
+            IsPassword = source.IsPassword,
         };
         _references[reference] = new CurrentElement(_generation, backendId, clone);
         foreach (SemanticNode child in source.Children)
@@ -241,7 +260,28 @@ public sealed class SemanticSession
         _ => kind.Trim(),
     };
 
-    private static bool AssertionPasses(SemanticNode node, SemanticAssertion assertion)
+    // Longest lastObserved reported, in UTF-16 code units (a prefix, never splitting a surrogate pair).
+    private const int LastObservedCap = 1024;
+
+    private static SemanticOperationTimeoutException TargetUnresponsive(string? lastObserved)
+    {
+        if (lastObserved is { Length: > LastObservedCap })
+        {
+            int length = char.IsHighSurrogate(lastObserved[LastObservedCap - 1]) ? LastObservedCap - 1 : LastObservedCap;
+            lastObserved = lastObserved[..length];
+        }
+
+        return new SemanticOperationTimeoutException(
+            "The wait timed out while the target could not be read (it may not be responding), so the condition could not be checked.",
+            new { reason = "wait_target_unresponsive", lastObserved },
+            innerException: null);
+    }
+
+    private static bool AssertionPasses(SemanticNode node, SemanticAssertion assertion) =>
+        AssertionPasses(AssertedValue(node, assertion), assertion);
+
+    // The asserted property's value as compared (lists comma-joined).
+    private static string? AssertedValue(SemanticNode node, SemanticAssertion assertion)
     {
         ArgumentNullException.ThrowIfNull(assertion);
         System.Reflection.PropertyInfo? property = typeof(SemanticNode).GetProperties()
@@ -256,7 +296,11 @@ public sealed class SemanticSession
             IEnumerable<string> values => string.Join(",", values),
             _ => raw.ToString(),
         };
+        return value;
+    }
 
+    private static bool AssertionPasses(string? value, SemanticAssertion assertion)
+    {
         if (assertion.Exists is bool exists && exists != !string.IsNullOrEmpty(value)) return false;
         if (assertion.Equals is not null && !string.Equals(value, assertion.Equals, StringComparison.OrdinalIgnoreCase)) return false;
         if (assertion.NotEquals is not null && string.Equals(value, assertion.NotEquals, StringComparison.OrdinalIgnoreCase)) return false;

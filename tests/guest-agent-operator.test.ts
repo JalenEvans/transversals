@@ -466,6 +466,30 @@ describe("H-6 agent error mapping", () => {
 
     expect(errorOf(result)).toMatchObject({ code: "ELEVATED_TARGET", commandIndex: 1 });
   });
+
+  // The caller sees why a wait timed out, in the same error output that carries ambiguous candidates.
+  it("surfaces TIMEOUT details from a ui_interact batch", async () => {
+    const details = { reason: "wait_target_unresponsive", lastObserved: "Connecting" };
+    const agent = createFakeGuestAgent({
+      handlers: {
+        snapshot: () => ({ id: "root", role: "Pane", capabilities: [], children: [] }),
+        find: () => {
+          throw new AgentFailure("TIMEOUT", "the target stopped responding", details);
+        },
+      },
+    });
+    const { call } = await connect(BASE_ENV, {
+      runCommand: fakePrlctl(),
+      spawnProcess: agent.spawnProcess,
+    });
+
+    const result = await call("ui_interact", {
+      vmId: VM_ID,
+      commands: [{ type: "snapshot" }, { type: "find", locator: { name: "Anything" } }],
+    });
+
+    expect(errorOf(result)).toMatchObject({ code: "TIMEOUT", commandIndex: 1, details });
+  });
 });
 
 // A-002: general input/window pass-through tools over the guest agent.

@@ -126,6 +126,7 @@ internal sealed class SemanticSnapshotBudget
             Value = Limit(source.Value, MaxFieldBytes, ref truncatedFields),
             Text = Limit(source.Text, MaxFieldBytes, ref truncatedFields),
             Capabilities = capabilities,
+            IsPassword = source.IsPassword,
         };
     }
 

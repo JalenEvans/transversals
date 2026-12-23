@@ -90,9 +90,7 @@ public sealed class NdjsonProtocolHandler
                 TimeoutException => SemanticErrorCodes.Timeout,
                 _ => SemanticErrorCodes.BackendFailure,
             };
-            object? details = error is SemanticAmbiguousException ambiguous
-                ? new { candidates = ambiguous.Candidates }
-                : null;
+            object? details = (error as SemanticException)?.Details;
             return JsonSerializer.Serialize(new
             {
                 id = requestId,

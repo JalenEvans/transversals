@@ -842,6 +842,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             IsEnabled = deadline.Call(() => element.CurrentIsEnabled) != 0,
             IsOffscreen = deadline.Call(() => element.CurrentIsOffscreen) != 0,
             HasKeyboardFocus = deadline.Call(() => element.CurrentHasKeyboardFocus) != 0,
+            IsPassword = ReadIsPassword(element, deadline),
         };
 
         if (PatternOrNull<IUIAutomationValuePattern>(element, UIA_PatternIds.UIA_ValuePatternId, deadline)
@@ -869,6 +870,21 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         if (deadline.Call(() => element.CurrentIsKeyboardFocusable) != 0) node.Capabilities.Add("Focus");
 
         return node;
+    }
+
+    // Fails closed: a failed read counts as a password, so the element's content is never reported (IsPassword is
+    // used only for redaction). A UIA timeout still propagates like any other read.
+    private static bool ReadIsPassword(IUIAutomationElement element, Deadline deadline)
+    {
+        deadline.Check();
+        try
+        {
+            return element.CurrentIsPassword != 0;
+        }
+        catch (Exception error) when (!UiaErrorTranslator.IsTimeout(error))
+        {
+            return true;
+        }
     }
 
     private static string? ReadText(IUIAutomationTextPattern textPattern, Deadline deadline)
@@ -1344,6 +1360,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         Value = source.Value,
         Text = source.Text,
         Capabilities = [.. source.Capabilities],
+        IsPassword = source.IsPassword,
     };
 
     internal static SemanticException Translate(Exception error, string message) =>

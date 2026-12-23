@@ -21,6 +21,10 @@ public sealed class SemanticNode
     public List<SemanticNode> Children { get; set; } = [];
     public SemanticTruncation? Truncation { get; set; }
 
+    /// <summary>UIA reports the element as a password field: its content must never leave the guest. Not serialized.</summary>
+    [JsonIgnore]
+    internal bool IsPassword { get; set; }
+
     // Copies every field; Capabilities and Children get new lists holding the same items.
     internal SemanticNode ShallowCopy()
     {
@@ -135,6 +139,9 @@ public class SemanticException : Exception
         : base(message, innerException) => Code = code;
 
     public string Code { get; }
+
+    /// <summary>Structured details, serialized as error.details (camelCase; null members omitted). Null: none.</summary>
+    public object? Details { get; protected init; }
 }
 
 public sealed record SemanticCandidateSummary(
@@ -162,7 +169,11 @@ public sealed class SemanticAmbiguousException : SemanticException
     public SemanticAmbiguousException(
         IReadOnlyList<SemanticCandidateSummary> candidates,
         string message = "The semantic locator matched more than one element.")
-        : base(SemanticErrorCodes.AmbiguousMatch, message) => Candidates = candidates;
+        : base(SemanticErrorCodes.AmbiguousMatch, message)
+    {
+        Candidates = candidates;
+        Details = new { candidates };
+    }
 
     public IReadOnlyList<SemanticCandidateSummary> Candidates { get; }
 }
@@ -208,6 +219,9 @@ public sealed class SemanticOperationTimeoutException : SemanticException
 {
     public SemanticOperationTimeoutException(string message, Exception? innerException = null)
         : base(SemanticErrorCodes.Timeout, message, innerException) { }
+
+    public SemanticOperationTimeoutException(string message, object? details, Exception? innerException)
+        : base(SemanticErrorCodes.Timeout, message, innerException) => Details = details;
 }
 
 // Every window that could match the scope was skipped as unreadable (hung or failing), so no match could
