@@ -42,14 +42,15 @@ public sealed class WindowInputTimeoutTests
     };
 
     // ---------- T13: the read-back decision after a timed-out WM_SETTEXT ----------
-    // The seam takes delegates instead of Win32 calls, so it runs on macOS, like SetValueTolerant.
+    // SetTextCore takes delegates instead of Win32 calls, so it runs on macOS, like SetValueTolerant. These cases
+    // have no request deadline, so only the read-back decision is in play.
 
     [Fact]
     public void T13_acknowledged_settext_does_not_read_back()
     {
         int reads = 0;
 
-        WindowsWindowMessenger.SetTextTolerant(() => { }, () => { reads++; return "COM7"; }, "COM7");
+        WindowsWindowMessenger.SetTextCore("COM7", deadline: null, _ => { }, _ => { reads++; return "COM7"; });
 
         Assert.Equal(0, reads);
     }
@@ -57,13 +58,13 @@ public sealed class WindowInputTimeoutTests
     [Fact]
     public void T13_timed_out_settext_whose_text_reads_back_exactly_succeeds()
     {
-        WindowsWindowMessenger.SetTextTolerant(() => throw new TimeoutException("not acknowledged"), () => "COM7", "COM7");
+        WindowsWindowMessenger.SetTextCore("COM7", deadline: null, _ => throw new TimeoutException("not acknowledged"), _ => "COM7");
     }
 
     [Fact]
     public void T13_timed_out_settext_with_empty_expected_text_matches_an_empty_read_back()
     {
-        WindowsWindowMessenger.SetTextTolerant(() => throw new TimeoutException("not acknowledged"), () => "", "");
+        WindowsWindowMessenger.SetTextCore("", deadline: null, _ => throw new TimeoutException("not acknowledged"), _ => "");
     }
 
     [Theory]
@@ -76,7 +77,7 @@ public sealed class WindowInputTimeoutTests
         TimeoutException timeout = new("not acknowledged");
 
         TimeoutException thrown = Assert.Throws<TimeoutException>(() =>
-            WindowsWindowMessenger.SetTextTolerant(() => throw timeout, () => readBack, "COM7"));
+            WindowsWindowMessenger.SetTextCore("COM7", deadline: null, _ => throw timeout, _ => readBack));
 
         Assert.Same(timeout, thrown);
     }
@@ -87,7 +88,7 @@ public sealed class WindowInputTimeoutTests
         TimeoutException timeout = new("not acknowledged");
 
         TimeoutException thrown = Assert.Throws<TimeoutException>(() =>
-            WindowsWindowMessenger.SetTextTolerant(() => throw timeout, () => throw new InvalidOperationException("read failed"), "COM7"));
+            WindowsWindowMessenger.SetTextCore("COM7", deadline: null, _ => throw timeout, _ => throw new InvalidOperationException("read failed")));
 
         Assert.Same(timeout, thrown);
     }

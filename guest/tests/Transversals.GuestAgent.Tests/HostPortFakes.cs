@@ -195,14 +195,15 @@ internal sealed class HostHarness
     public HostHarness(int? responseByteBudget = null, bool withPorts = true)
     {
         Backend = new StubSemanticBackend(CreateRoot());
-        SemanticSession session = new(Backend, new StubSemanticClock());
+        StubSemanticClock clock = new();
+        SemanticSession session = new(Backend, clock);
         GuestHostPorts ports = new(Info, Process, Screen, Input, Windows, WindowCapture, WindowMessenger);
         Handler = (withPorts, responseByteBudget) switch
         {
-            (true, int budget) => new NdjsonProtocolHandler(session, ports, budget),
-            (true, null) => new NdjsonProtocolHandler(session, ports),
-            (false, int budget) => new NdjsonProtocolHandler(session, budget),
-            (false, null) => new NdjsonProtocolHandler(session),
+            (true, int budget) => new NdjsonProtocolHandler(session, ports, budget) { Clock = clock },
+            (true, null) => new NdjsonProtocolHandler(session, ports) { Clock = clock },
+            (false, int budget) => new NdjsonProtocolHandler(session, budget) { Clock = clock },
+            (false, null) => new NdjsonProtocolHandler(session) { Clock = clock },
         };
     }
 

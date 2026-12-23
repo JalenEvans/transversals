@@ -63,7 +63,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         ArgumentNullException.ThrowIfNull(scope);
         if (scope.MaxDepth is < 0 or > 64) throw new ArgumentOutOfRangeException(nameof(scope.MaxDepth));
         if (scope.MaxNodes is <= 0 or > 10_000) throw new ArgumentOutOfRangeException(nameof(scope.MaxNodes));
-        return RunOnClientThread(() => Snapshot(scope, cancellationToken), cancellationToken);
+        // The request deadline is ambient (AsyncLocal) and does not flow to the worker thread: capture it here.
+        RequestDeadline? request = SemanticRequestScope.Current;
+        return RunOnClientThread(() => Snapshot(scope, request, cancellationToken), cancellationToken);
     }
 
     // Re-reads one element of the current snapshot: its current properties under the same id, no children,
@@ -71,17 +73,19 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     public Task<SemanticNode> ReadAsync(string backendId, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return RunOnClientThread(() => Read(backendId), cancellationToken);
+        RequestDeadline? request = SemanticRequestScope.Current; // captured before the worker thread (see SnapshotAsync)
+        return RunOnClientThread(() => Read(backendId, request), cancellationToken);
     }
 
     public Task InteractAsync(string id, SemanticAction action, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(action);
         cancellationToken.ThrowIfCancellationRequested();
+        RequestDeadline? request = SemanticRequestScope.Current; // captured before the worker thread (see SnapshotAsync)
         return RunOnClientThread(
             () =>
             {
-                Interact(id, action);
+                Interact(id, action, request);
                 return true;
             },
             cancellationToken);
@@ -168,7 +172,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         _writeClient = null;
     }
 
-    private SemanticNode Snapshot(SemanticScope scope, CancellationToken cancellationToken)
+    private SemanticNode Snapshot(SemanticScope scope, RequestDeadline? request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         long generation = ++_generation;
@@ -229,7 +233,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                 }
 
                 // Once the snapshot budget is spent, the remaining windows are neither pinged nor read.
+                // Also capped at what the request has left: windows past it are skipped the same way.
                 TimeSpan snapshotLeft = SnapshotBudget - snapshotClock.Elapsed;
+                if (request is not null && request.Remaining < snapshotLeft) snapshotLeft = request.Remaining;
                 if (snapshotLeft <= TimeSpan.Zero)
                 {
                     if (RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes)) unreadableCandidates++;
@@ -301,7 +307,12 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             {
                 // A skipped window could have matched: report it as unreadable (or elevated), not NOT_FOUND.
                 if (elevatedCandidates + unreadableCandidates > 0)
+                {
+                    // The request has run out of time: report that, not the windows it left unread, as the reason.
+                    if (request is not null && request.Remaining <= TimeSpan.Zero)
+                        throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage);
                     throw UnreadableScopeError(elevatedCandidates, unreadableCandidates);
+                }
                 throw new SemanticNotFoundException("No window matched the requested scope.");
             }
 
@@ -341,11 +352,11 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
     }
 
-    private SemanticNode Read(string backendId)
+    private SemanticNode Read(string backendId, RequestDeadline? request)
     {
         try
         {
-            Deadline deadline = LiveDeadline();
+            Deadline deadline = LiveDeadline(request);
             // Window checks first: no UIA call is made for a closed or already hung window.
             RegisteredElement registered = LiveElement(backendId);
             EnsureAttached(registered, ReadClient, deadline);
@@ -362,11 +373,15 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
 
     // A stalled action fails with TIMEOUT at the native timeout, but the provider may still complete it later
     // (e.g. a stalled Invoke that eventually fires).
-    private void Interact(string id, SemanticAction action)
+    private void Interact(string id, SemanticAction action, RequestDeadline? request)
     {
         try
         {
-            Deadline deadline = LiveDeadline();
+            Deadline deadline = LiveDeadline(request);
+            // A value write the request has no time for is refused before anything else, so nothing is sent to the
+            // provider. Checked again just before SetValue (see WriteValue).
+            if (string.Equals(action.Kind?.Trim(), "value", StringComparison.OrdinalIgnoreCase))
+                EnsureTimeForValueWrite(request);
             // Window checks first: no UIA call is made for a closed or already hung window.
             RegisteredElement registered = LiveElement(id);
             EnsureAttached(registered, ReadClient, deadline);
@@ -378,10 +393,21 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
     }
 
-    private Deadline LiveDeadline()
+    // The live budget, capped at what the request has left; if that is the binding limit, running out is the
+    // request's TIMEOUT.
+    private Deadline LiveDeadline(RequestDeadline? request)
     {
+        (TimeSpan limit, bool requestBound) = RequestDeadline.Cap(request, LiveCallBudget);
+        if (requestBound)
+        {
+            return new Deadline(
+                limit,
+                () => new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage),
+                request);
+        }
+
         TimeSpan budget = LiveCallBudget;
-        return new Deadline(budget, () => new SemanticOperationTimeoutException(
+        return new Deadline(budget, request: request, expired: () => new SemanticOperationTimeoutException(
             $"UI Automation did not respond within {budget.TotalSeconds:0.#} s (the target may be slow or stalled)."));
     }
 
@@ -477,6 +503,15 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
     }
 
+    // A timed-out write still runs its confirmation (up to the write timeout plus a read-back queued behind it),
+    // so a write starts only if the request has time for that worst case; otherwise nothing is written.
+    private void EnsureTimeForValueWrite(RequestDeadline? request)
+    {
+        if (request is not null && request.Remaining < WriteTransactionTimeout + 2 * TransactionTimeout)
+            throw new SemanticRequestDeadlineException(
+                "The request does not have enough time left for the value write to finish or be confirmed; nothing was written.");
+    }
+
     // The write goes through the write client (its longer timeout lets a late acknowledgement succeed), on an
     // element obtained through that client. If the write still times out, one read-back through the read client
     // on the snapshot's element decides it (see SetValueTolerant). Every call up to and including SetValue
@@ -490,6 +525,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             IUIAutomationValuePattern valuePattern = Pattern<IUIAutomationValuePattern>(
                 writable, UIA_PatternIds.UIA_ValuePatternId, "Value", deadline);
             deadline.Check();
+            EnsureTimeForValueWrite(deadline.Request); // again: the time left may have shrunk since the start
             SetValueTolerant(
                 () => valuePattern.SetValue(expected),
                 () =>
@@ -684,9 +720,12 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     /// capped by the native client's timeouts), but no call starts after it. When spent, Check throws the
     /// exception the owner chose (TIMEOUT for a live call, a skipped window for a build).
     /// </summary>
-    private sealed class Deadline(TimeSpan budget, Func<Exception> expired)
+    private sealed class Deadline(TimeSpan budget, Func<Exception> expired, RequestDeadline? request = null)
     {
         private readonly Stopwatch _clock = Stopwatch.StartNew();
+
+        /// <summary>The request deadline this call runs under, if any (for checks a plain budget cannot express).</summary>
+        public RequestDeadline? Request => request;
 
         /// <summary>Never spent.</summary>
         public static Deadline None { get; } = new(TimeSpan.MaxValue, () => new InvalidOperationException());

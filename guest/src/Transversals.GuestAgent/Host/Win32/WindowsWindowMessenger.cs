@@ -38,32 +38,59 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
         // confirm it and would only block for ReadBackTimeoutMs. Fail now with a timeout (still TIMEOUT).
         if (IsHungAppWindow(hwnd))
             throw new TimeoutException($"WM_SETTEXT to window {handle} not sent: the target is not responding (hung).");
-        SetTextTolerant(
-            () =>
+        SetTextCore(
+            text,
+            SemanticRequestScope.Current,
+            limit =>
             {
-                if (SendMessageTimeoutString(hwnd, WM_SETTEXT, IntPtr.Zero, text, SMTO_ABORTIFHUNG, SendTimeoutMs, out _) == IntPtr.Zero)
+                if (SendMessageTimeoutString(
+                        hwnd, WM_SETTEXT, IntPtr.Zero, text, SMTO_ABORTIFHUNG, TimeoutMilliseconds(limit), out _) == IntPtr.Zero)
                     throw SendFailure(Marshal.GetLastWin32Error(), "WM_SETTEXT", handle);
             },
-            () => ReadTextBack(hwnd, text.Length),
-            text);
+            limit => ReadTextBack(hwnd, text.Length, TimeoutMilliseconds(limit)));
     }
 
-    // Some controls apply WM_SETTEXT but stall before acknowledging it, so the send times out. On timeout, read
-    // the text back: if it equals what was written (ordinal), the write succeeded. Otherwise the exception filter
-    // is false and the original TimeoutException propagates unchanged. Mirrors WindowsUiaBackend.SetValueTolerant.
-    // Internal for tests; must not call Win32 so it is callable on macOS.
-    internal static void SetTextTolerant(Action set, Func<string?> readBack, string expected)
+    private static uint TimeoutMilliseconds(TimeSpan limit) =>
+        (uint)Math.Clamp(Math.Ceiling(limit.TotalMilliseconds), 1, uint.MaxValue);
+
+    /// <summary>
+    /// WM_SETTEXT (own limit <see cref="SendTimeoutMs"/>) and, if it times out, one read-back (own limit
+    /// <see cref="ReadBackTimeoutMs"/>) that confirms it if the text equals what was written (ordinal). Each limit
+    /// is capped at what the request has left, evaluated just before that step. When the request's deadline is the
+    /// binding limit - no time to send, a send cut off, or a capped read-back that did not confirm - the result is
+    /// SemanticRequestDeadlineException; otherwise an unconfirmed send keeps its original TimeoutException.
+    /// send(limit) throws TimeoutException on a timeout; readBack(limit) returns the text or null. Pure (no Win32);
+    /// internal for tests.
+    /// </summary>
+    internal static void SetTextCore(
+        string text,
+        RequestDeadline? deadline,
+        Action<TimeSpan> send,
+        Func<TimeSpan, string?> readBack)
     {
+        ArgumentNullException.ThrowIfNull(text);
+        (TimeSpan sendLimit, bool sendBound) =
+            RequestDeadline.Cap(deadline, TimeSpan.FromMilliseconds(SendTimeoutMs));
+        if (sendLimit <= TimeSpan.Zero)
+            throw new SemanticRequestDeadlineException(
+                SemanticRequestDeadlineException.DefaultMessage + " The text was not sent.");
         try
         {
-            set();
+            send(sendLimit);
         }
-        catch (TimeoutException) when (TextApplied(readBack, expected))
+        catch (TimeoutException error)
         {
+            // Cut off by the request: there is no time left to read back with.
+            if (sendBound) throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage, error);
+            (TimeSpan readLimit, bool readBound) =
+                RequestDeadline.Cap(deadline, TimeSpan.FromMilliseconds(ReadBackTimeoutMs));
+            if (readLimit > TimeSpan.Zero && TextApplied(() => readBack(readLimit), text)) return;
+            if (readBound) throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage, error);
+            throw;
         }
     }
 
-    // Any read failure means "not confirmed".
+    // A read-back equal to what was written (ordinal) confirms it; any read failure means "not confirmed".
     private static bool TextApplied(Func<string?> readBack, string expected)
     {
         try
@@ -79,14 +106,14 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
     /// <summary>
     /// One blocking WM_GETTEXT, or null if it fails. Flags 0, not SMTO_ABORTIFHUNG: during the stall that made
     /// WM_SETTEXT time out, Windows flags the window hung and an ABORTIFHUNG send fails at once. Worst case is
-    /// SendTimeoutMs + ReadBackTimeoutMs (15 s), under the host's 30 s request limit.
+    /// SendTimeoutMs + ReadBackTimeoutMs (15 s), both also capped at what the request has left (SetTextCore).
     /// </summary>
-    private static string? ReadTextBack(IntPtr hwnd, int expectedLength)
+    private static string? ReadTextBack(IntPtr hwnd, int expectedLength, uint timeoutMs)
     {
         // One extra char so longer text reads back as a mismatch, plus the terminator. Not capped: settext
         // input is already bounded upstream.
         char[] buffer = new char[expectedLength + 2];
-        if (SendMessageTimeoutBuffer(hwnd, WM_GETTEXT, new IntPtr(buffer.Length), buffer, 0, ReadBackTimeoutMs, out IntPtr copied) ==
+        if (SendMessageTimeoutBuffer(hwnd, WM_GETTEXT, new IntPtr(buffer.Length), buffer, 0, timeoutMs, out IntPtr copied) ==
             IntPtr.Zero)
         {
             return null;
@@ -102,19 +129,28 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
         IntPtr hwnd = new(handle);
         IntPtr root = GetAncestor(hwnd, GA_ROOT);
         if (root == IntPtr.Zero) root = hwnd;
+        // Capped at what the request has left; running out of that shortened time is the request's TIMEOUT.
+        (TimeSpan deadline, bool requestBound) = RequestDeadline.Cap(SemanticRequestScope.Current, TypeTextDeadline);
         long started = Stopwatch.GetTimestamp();
-        TypeTextCore(
-            handle,
-            text,
-            character => TryPost(hwnd, WM_CHAR, character, 1),
-            // A closed window counts as responsive: the next post fails and reports it as before.
-            () => IsResponsiveForTyping(
-                TypeTextDeadline - Stopwatch.GetElapsedTime(started),
-                timeoutMs => WindowPing.Send(root, timeoutMs) == WindowPing.Response.Hung,
-                () => IsHungAppWindow(root)),
-            () => Stopwatch.GetElapsedTime(started),
-            Thread.Sleep,
-            TypeTextDeadline);
+        try
+        {
+            TypeTextCore(
+                handle,
+                text,
+                character => TryPost(hwnd, WM_CHAR, character, 1),
+                // A closed window counts as responsive: the next post fails and reports it as before.
+                () => IsResponsiveForTyping(
+                    deadline - Stopwatch.GetElapsedTime(started),
+                    timeoutMs => WindowPing.Send(root, timeoutMs) == WindowPing.Response.Hung,
+                    () => IsHungAppWindow(root)),
+                () => Stopwatch.GetElapsedTime(started),
+                Thread.Sleep,
+                deadline);
+        }
+        catch (TimeoutException error) when (requestBound)
+        {
+            throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage, error);
+        }
     }
 
     /// <summary>

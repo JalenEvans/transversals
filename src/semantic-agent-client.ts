@@ -119,11 +119,23 @@ export type SemanticInputTargetUnresponsiveDetails = {
   charactersQueued: number;
 };
 
+/**
+ * TIMEOUT because the request ran out of time before the host's limit: `completed` commands finished,
+ * `inProgress` is the index of the one cut short (null if none was), and `notStarted` were never started.
+ */
+export type SemanticRequestDeadlineDetails = {
+  reason: "request_deadline";
+  completed: number;
+  inProgress: number | null;
+  notStarted: number;
+};
+
 /** Structured error details; each code accepts only its own shapes (see parseGuestErrorDetails). */
 export type SemanticErrorDetails =
   | SemanticAmbiguousDetails
   | SemanticWaitTargetUnresponsiveDetails
-  | SemanticInputTargetUnresponsiveDetails;
+  | SemanticInputTargetUnresponsiveDetails
+  | SemanticRequestDeadlineDetails;
 
 export type SemanticScrollDirection =
   | "up"
@@ -682,9 +694,23 @@ function parseTimeoutDetails(value: Record<string, unknown>): SemanticErrorDetai
       if (!hasOnlyKeys(value, ["reason", "charactersQueued"])) return undefined;
       if (!Number.isSafeInteger(value.charactersQueued) || (value.charactersQueued as number) < 0) return undefined;
       return { reason: "input_target_unresponsive", charactersQueued: value.charactersQueued as number };
+    case "request_deadline":
+      if (!hasOnlyKeys(value, ["reason", "completed", "inProgress", "notStarted"])) return undefined;
+      if (!isCount(value.completed) || !isCount(value.notStarted)) return undefined;
+      if (value.inProgress !== null && !isCount(value.inProgress)) return undefined;
+      return {
+        reason: "request_deadline",
+        completed: value.completed,
+        inProgress: value.inProgress,
+        notStarted: value.notStarted,
+      };
     default:
       return undefined;
   }
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
 function parseAmbiguousDetails(value: Record<string, unknown>): SemanticAmbiguousDetails | undefined {

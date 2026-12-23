@@ -150,7 +150,9 @@ public sealed class SemanticSession
         if (timeout < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
         if (pollInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(pollInterval));
 
-        DateTimeOffset deadline = _clock.UtcNow + timeout;
+        // The request's deadline caps the wait; if it is the binding limit, running out is the request's TIMEOUT.
+        (TimeSpan limit, bool requestBound) = RequestDeadline.Cap(SemanticRequestScope.Current, timeout);
+        DateTimeOffset deadline = _clock.UtcNow + limit;
         // The asserted property's value from the most recent poll that read the target (null for a password field).
         string? lastObserved = null;
         bool lastPollUnreadable = false;
@@ -181,6 +183,7 @@ public sealed class SemanticSession
             {
                 // The last poll could not look at the target, so the condition was not seen to fail: TIMEOUT with
                 // what was last seen, not ASSERTION_TIMEOUT.
+                if (requestBound) throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage);
                 if (lastPollUnreadable) throw TargetUnresponsive(lastObserved);
                 throw new SemanticTimeoutException();
             }

@@ -467,6 +467,55 @@ describe("H-6 agent error mapping", () => {
     expect(errorOf(result)).toMatchObject({ code: "ELEVATED_TARGET", commandIndex: 1 });
   });
 
+  // A request that ran out of its deadline says which commands finished, which was cut short and which never
+  // started, over the semantic (`execute`) path.
+  it("surfaces request_deadline details from a ui_interact batch", async () => {
+    const details = { reason: "request_deadline", completed: 1, inProgress: 1, notStarted: 0 };
+    const agent = createFakeGuestAgent({
+      handlers: {
+        snapshot: () => ({ id: "root", role: "Pane", capabilities: [], children: [] }),
+        find: () => {
+          throw new AgentFailure("TIMEOUT", "the request ran out of time", details);
+        },
+      },
+    });
+    const { call } = await connect(BASE_ENV, {
+      runCommand: fakePrlctl(),
+      spawnProcess: agent.spawnProcess,
+    });
+
+    const result = await call("ui_interact", {
+      vmId: VM_ID,
+      commands: [{ type: "snapshot" }, { type: "find", locator: { name: "Anything" } }],
+    });
+
+    expect(errorOf(result)).toMatchObject({ code: "TIMEOUT", commandIndex: 1, details });
+  });
+
+  it("surfaces request_deadline details with a null inProgress", async () => {
+    const details = { reason: "request_deadline", completed: 1, inProgress: null, notStarted: 1 };
+    const agent = createFakeGuestAgent({
+      handlers: {
+        snapshot: () => ({ id: "root", role: "Pane", capabilities: [], children: [] }),
+        find: () => {
+          throw new AgentFailure("TIMEOUT", "the request ran out of time", details);
+        },
+      },
+    });
+    const { call } = await connect(BASE_ENV, {
+      runCommand: fakePrlctl(),
+      spawnProcess: agent.spawnProcess,
+    });
+
+    const result = await call("ui_interact", {
+      vmId: VM_ID,
+      commands: [{ type: "snapshot" }, { type: "find", locator: { name: "Anything" } }],
+    });
+
+    expect(errorOf(result)).toMatchObject({ code: "TIMEOUT", details });
+    expect((errorOf(result).details as Record<string, unknown>).inProgress).toBeNull();
+  });
+
   // The caller sees why a wait timed out, in the same error output that carries ambiguous candidates.
   it("surfaces TIMEOUT details from a ui_interact batch", async () => {
     const details = { reason: "wait_target_unresponsive", lastObserved: "Connecting" };
@@ -1280,6 +1329,21 @@ describe("T13 window_input", () => {
     const result = await call("window_input", { vmId: VM_ID, handle: 1001, action: "type", text: "hello" });
 
     expect(result.isError).toBe(true);
+    expect(errorOf(result)).toMatchObject({ code: "TIMEOUT", commandIndex: 0, details });
+  });
+
+  // ... and over the raw `send` path that window_input uses.
+  it("surfaces the request_deadline details of a window_input TIMEOUT", async () => {
+    const details = { reason: "request_deadline", completed: 0, inProgress: 0, notStarted: 0 };
+    const agent = windowToolsAgent({
+      window_input: () => {
+        throw new AgentFailure("TIMEOUT", "the request ran out of time", details);
+      },
+    });
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    const result = await call("window_input", { vmId: VM_ID, handle: 1001, action: "type", text: "hello" });
+
     expect(errorOf(result)).toMatchObject({ code: "TIMEOUT", commandIndex: 0, details });
   });
 

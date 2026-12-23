@@ -65,7 +65,9 @@ public sealed class HostProtocolTests
         HostResponse.SingleOkResult(response);
         ProcessRunRequest request = Assert.Single(harness.Process.Requests);
         Assert.Equal(script, request.Script);
-        Assert.Equal(TimeSpan.FromMilliseconds(30_000), request.Timeout);
+        // The default is 30 s, but the request's own budget (30 s base minus a 6 s margin, no allowance for an exec
+        // without a timeoutMs) caps it.
+        Assert.Equal(TimeSpan.FromSeconds(24), request.Timeout);
         Assert.Equal(65_536, request.MaxOutputBytes);
     }
 
