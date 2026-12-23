@@ -15,21 +15,23 @@ public sealed class StalledValueWriteTests
     private static readonly TimeSpan SnapshotBudget = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(1);
 
-    // Timing for the read-back tests: the write times out at the transaction timeout, and the read-back queues
-    // behind the stalled SetValue on the provider's UI thread, so it confirms only if the remaining stall
-    // (AckDelay - timeout, here ~0.4 s) is well under TransactionTimeout; the margin absorbs a cold start.
-    private static readonly TimeSpan SharedTimeout = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan AckDelay = TimeSpan.FromSeconds(2.4);
+    // Timing for the read-back tests. The write must time out well before the provider acknowledges it, and the
+    // read-back, which queues behind the stalled SetValue on the provider's UI thread, must have a timeout well
+    // over the stall that remains: write timeout 1 s vs ack 3 s (2 s of margin before the ack could land inside
+    // the write timeout), and read timeout 4 s vs the ~2 s still left when the read-back starts.
+    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan AckDelay = TimeSpan.FromSeconds(3);
 
-    // The timeout plus the rest of the stall (~2.5 s), with room for scheduling.
-    private static readonly TimeSpan WriteBound = TimeSpan.FromSeconds(5);
+    // The write timeout plus the rest of the stall (~3 s), with room for scheduling.
+    private static readonly TimeSpan WriteBound = TimeSpan.FromSeconds(6);
 
     [Fact]
     public async Task Value_write_that_the_provider_applied_but_acknowledged_late_succeeds_after_the_deadline()
     {
         using OutOfProcessStallWindow provider = OutOfProcessStallWindow.Start(valueAckDelay: AckDelay);
         WindowsUiaBackend backend = BudgetedBackend.Create(
-            WindowBudget, SnapshotBudget, ConnectionTimeout, SharedTimeout);
+            WindowBudget, SnapshotBudget, ConnectionTimeout, ReadTimeout, WriteTimeout);
         SemanticNode element = await FindValueElementAsync(backend, provider);
 
         Stopwatch clock = Stopwatch.StartNew();
@@ -39,6 +41,7 @@ public sealed class StalledValueWriteTests
             CancellationToken.None);
         clock.Stop();
 
+        Assert.Equal(1, backend.ValueReadBackCount);
         Assert.True(clock.Elapsed < WriteBound, $"The write took {clock.Elapsed.TotalSeconds:0.0} s.");
         SemanticNode live = await backend.ReadAsync(element.Id, CancellationToken.None);
         Assert.Equal("abc", live.Value);
@@ -52,7 +55,7 @@ public sealed class StalledValueWriteTests
             valueAckDelay: AckDelay,
             upperCaseValue: true);
         WindowsUiaBackend backend = BudgetedBackend.Create(
-            WindowBudget, SnapshotBudget, ConnectionTimeout, SharedTimeout);
+            WindowBudget, SnapshotBudget, ConnectionTimeout, ReadTimeout, WriteTimeout);
         SemanticNode element = await FindValueElementAsync(backend, provider);
 
         Stopwatch clock = Stopwatch.StartNew();
@@ -63,6 +66,7 @@ public sealed class StalledValueWriteTests
                 CancellationToken.None));
         clock.Stop();
 
+        Assert.Equal(1, backend.ValueReadBackCount);
         Assert.Equal(SemanticErrorCodes.Timeout, error.Code);
         Assert.True(clock.Elapsed < WriteBound, $"The write took {clock.Elapsed.TotalSeconds:0.0} s.");
     }
