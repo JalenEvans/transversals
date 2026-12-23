@@ -14,13 +14,14 @@ internal sealed class OutOfProcessStallWindow : IDisposable
 {
     public const string ElementId = "stalling-element";
     public const string ValueElementId = "value-element";
+    public const string SlowElementId = "slow-element-0";
     private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
 
     private readonly Process _process;
     private readonly string _flagFile = Path.Combine(Path.GetTempPath(), $"transversals-stall-{Guid.NewGuid():N}.flag");
 
-    private OutOfProcessStallWindow(int windowCount, bool armed, TimeSpan? valueAckDelay, bool upperCaseValue)
+    private OutOfProcessStallWindow(int windowCount, bool armed, TimeSpan? valueAckDelay, bool upperCaseValue, TimeSpan? callDelay)
     {
         string helper = Path.Combine(AppContext.BaseDirectory, "StallHost", "Transversals.GuestAgent.StallHost.exe");
         if (!File.Exists(helper))
@@ -37,6 +38,7 @@ internal sealed class OutOfProcessStallWindow : IDisposable
         if (valueAckDelay is TimeSpan delay)
             start.ArgumentList.Add($"--ack-delay-ms={(int)delay.TotalMilliseconds}");
         if (upperCaseValue) start.ArgumentList.Add("--transform=upper");
+        if (callDelay is TimeSpan perCall) start.ArgumentList.Add($"--call-delay-ms={(int)perCall.TotalMilliseconds}");
         for (int index = 0; index < windowCount; index++)
             start.ArgumentList.Add($"Transversals stall host {Guid.NewGuid():N}");
         _process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the StallHost helper.");
@@ -81,19 +83,35 @@ internal sealed class OutOfProcessStallWindow : IDisposable
     /// stored the value (a provider that applies a write but acknowledges it late).
     /// </param>
     /// <param name="upperCaseValue">True to make that element store the value upper-cased instead.</param>
+    /// <param name="callDelay">Per-call delay for the slow elements while <see cref="SlowDown"/> is active.</param>
     public static OutOfProcessStallWindow Start(
         int windowCount = 1,
         bool armed = false,
         TimeSpan? valueAckDelay = null,
-        bool upperCaseValue = false) =>
-        new(windowCount, armed, valueAckDelay, upperCaseValue);
+        bool upperCaseValue = false,
+        TimeSpan? callDelay = null) =>
+        new(windowCount, armed, valueAckDelay, upperCaseValue, callDelay);
+
+    /// <summary>
+    /// Makes every property read of the three slow elements ("slow-element-0".."2", present when started with
+    /// <c>callDelay</c>) take that long, until <see cref="Restore"/>: slow on each call, never stalled.
+    /// </summary>
+    public void SlowDown() => File.WriteAllText(_flagFile + ".slow", string.Empty);
+
+    public void Restore() => DeleteQuietly(_flagFile + ".slow");
 
     /// <summary>Makes every name read of the helper's elements block until <see cref="Release"/>.</summary>
     public void Arm() => File.WriteAllText(_flagFile, string.Empty);
 
     public void Release()
     {
-        try { File.Delete(_flagFile); }
+        DeleteQuietly(_flagFile);
+        Restore();
+    }
+
+    private static void DeleteQuietly(string path)
+    {
+        try { File.Delete(path); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }

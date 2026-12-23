@@ -4,5 +4,16 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- Pin every package (including content hashes) in a committed packages.lock.json per project. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
+  <!--
+    CI (GitHub Actions and most CI systems set CI=true) restores in locked mode, so a changed package
+    version or hash fails the restore instead of silently resolving. Local restores stay unlocked so
+    dependency changes can regenerate the lock files. This covers every guest:* script and the CI job.
+  -->
+  <PropertyGroup Condition="'$(CI)' == 'true'">
+    <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
 </Project>

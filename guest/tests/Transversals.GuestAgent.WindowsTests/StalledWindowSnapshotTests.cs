@@ -18,7 +18,8 @@ public sealed class StalledWindowSnapshotTests
 {
     private static readonly TimeSpan WindowBudget = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan SnapshotBudget = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan CallBudget = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(0.5);
+    private static readonly TimeSpan TransactionTimeout = TimeSpan.FromSeconds(1);
 
     // Generous over the 1 s budgets (UIA cold start, scheduling) yet far under the 10-30 s stall.
     private static readonly TimeSpan SnapshotBound = TimeSpan.FromSeconds(2.5);
@@ -29,7 +30,7 @@ public sealed class StalledWindowSnapshotTests
     {
         using StaWpfWindowHost healthy = StaWpfWindowHost.Show(() => new UIElement[] { new Button { Content = "Healthy" } });
         using OutOfProcessStallWindow stalling = OutOfProcessStallWindow.Start(armed: true);
-        WindowsUiaBackend backend = BudgetedBackend.Create(WindowBudget, SnapshotBudget, CallBudget);
+        WindowsUiaBackend backend = BudgetedBackend.Create(WindowBudget, SnapshotBudget, ConnectionTimeout, TransactionTimeout);
 
         Stopwatch clock = Stopwatch.StartNew();
         SemanticNode root = await backend.SnapshotAsync(new SemanticScope(), CancellationToken.None);
@@ -48,7 +49,7 @@ public sealed class StalledWindowSnapshotTests
     public async Task Snapshot_scoped_to_a_window_that_stalls_mid_build_fails_as_unreadable()
     {
         using OutOfProcessStallWindow stalling = OutOfProcessStallWindow.Start(armed: true);
-        WindowsUiaBackend backend = BudgetedBackend.Create(WindowBudget, SnapshotBudget, CallBudget);
+        WindowsUiaBackend backend = BudgetedBackend.Create(WindowBudget, SnapshotBudget, ConnectionTimeout, TransactionTimeout);
 
         Stopwatch clock = Stopwatch.StartNew();
         SemanticWindowUnreadableException error = await Assert.ThrowsAsync<SemanticWindowUnreadableException>(() =>
@@ -71,7 +72,8 @@ public sealed class StalledWindowSnapshotTests
         WindowsUiaBackend backend = BudgetedBackend.Create(
             WindowBudget,
             snapshotBudget: TimeSpan.FromSeconds(1.5),
-            CallBudget);
+            ConnectionTimeout,
+            TransactionTimeout);
 
         Stopwatch clock = Stopwatch.StartNew();
         SemanticWindowUnreadableException error = await Assert.ThrowsAsync<SemanticWindowUnreadableException>(() =>
@@ -112,7 +114,7 @@ public sealed class StalledWindowSnapshotTests
     public async Task Live_read_of_an_element_that_stalls_after_the_snapshot_fails_as_timeout()
     {
         using OutOfProcessStallWindow stalling = OutOfProcessStallWindow.Start();
-        WindowsUiaBackend backend = BudgetedBackend.Create(WindowBudget, SnapshotBudget, CallBudget);
+        WindowsUiaBackend backend = BudgetedBackend.Create(WindowBudget, SnapshotBudget, ConnectionTimeout, TransactionTimeout);
         SemanticNode root = await backend.SnapshotAsync(
             new SemanticScope { ProcessId = stalling.ProcessId, WindowHandle = stalling.WindowHandle },
             CancellationToken.None);

@@ -12,12 +12,14 @@ using System.Windows.Threading;
 namespace Transversals.GuestAgent.StallHost;
 
 /// <summary>
-/// Usage: StallHost.exe &lt;flagFile&gt; [--ack-delay-ms=N] [--transform=upper] &lt;title&gt;...
+/// Usage: StallHost.exe &lt;flagFile&gt; [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] &lt;title&gt;...
 /// Shows one window per title, each on its own STA thread, containing
 /// - an element (AutomationId "stalling-element") whose UI Automation name read blocks while the flag file
 ///   exists (30 s cap), and
 /// - an edit-like element (AutomationId "value-element") whose Value pattern stores a written value (upper-cased
 ///   with --transform=upper), then keeps SetValue from returning for N ms.
+/// - with --call-delay-ms=N, three elements ("slow-element-0".."2") whose every property read takes N ms while the
+///   file "&lt;flagFile&gt;.slow" exists: a provider that is slow on each call but never stalls.
 /// Prints "HWND=&lt;handle&gt;" per window once it has rendered. Exits by itself after two minutes.
 /// </summary>
 internal static class Program
@@ -29,7 +31,7 @@ internal static class Program
         string[] titles = args.Skip(1).Where(argument => !argument.StartsWith("--", StringComparison.Ordinal)).ToArray();
         if (args.Length < 2 || titles.Length == 0)
         {
-            Console.Error.WriteLine("usage: StallHost <flagFile> [--ack-delay-ms=N] [--transform=upper] <title>...");
+            Console.Error.WriteLine("usage: StallHost <flagFile> [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] <title>...");
             return 1;
         }
 
@@ -38,9 +40,12 @@ internal static class Program
             Option(args, "--ack-delay-ms=") ?? "0",
             CultureInfo.InvariantCulture));
         bool upperCase = Option(args, "--transform=") == "upper";
+        TimeSpan callDelay = TimeSpan.FromMilliseconds(int.Parse(
+            Option(args, "--call-delay-ms=") ?? "0",
+            CultureInfo.InvariantCulture));
         foreach (string title in titles)
         {
-            Thread thread = new(() => RunWindow(title, flagFile, ackDelay, upperCase))
+            Thread thread = new(() => RunWindow(title, flagFile, ackDelay, upperCase, callDelay))
             {
                 IsBackground = true,
                 Name = $"StallHost {title}",
@@ -57,16 +62,28 @@ internal static class Program
     private static string? Option(string[] args, string prefix) =>
         args.FirstOrDefault(argument => argument.StartsWith(prefix, StringComparison.Ordinal))?[prefix.Length..];
 
-    private static void RunWindow(string title, string flagFile, TimeSpan ackDelay, bool upperCase)
+    private static void RunWindow(string title, string flagFile, TimeSpan ackDelay, bool upperCase, TimeSpan callDelay)
     {
         StallingNameElement stalling = new(flagFile) { Width = 160, Height = 24 };
         AutomationProperties.SetAutomationId(stalling, "stalling-element");
         ValueElement value = new(ackDelay, upperCase) { Width = 160, Height = 24 };
         AutomationProperties.SetAutomationId(value, "value-element");
+        StackPanel panel = new() { Children = { stalling, value } };
+        if (callDelay > TimeSpan.Zero)
+        {
+            for (int index = 0; index < 3; index++)
+            {
+                SlowElement slow = new(flagFile + ".slow", callDelay) { Width = 160, Height = 24 };
+                AutomationProperties.SetAutomationId(slow, $"slow-element-{index}");
+                AutomationProperties.SetName(slow, $"Slow {index}");
+                panel.Children.Add(slow);
+            }
+        }
+
         Window window = new()
         {
             Title = title,
-            Content = new StackPanel { Children = { stalling, value } },
+            Content = panel,
             Width = 360,
             Height = 240,
             Left = 0,
@@ -145,6 +162,46 @@ internal static class Program
         protected override bool IsControlElementCore() => true;
 
         protected override bool IsContentElementCore() => true;
+    }
+
+    private sealed class SlowElement(string slowFlagFile, TimeSpan callDelay) : FrameworkElement
+    {
+        public void Delay()
+        {
+            if (File.Exists(slowFlagFile)) BusySpin(callDelay);
+        }
+
+        protected override AutomationPeer OnCreateAutomationPeer() => new SlowPeer(this);
+    }
+
+    // Every property a client reads takes a while, but none stalls past a transaction timeout.
+    private sealed class SlowPeer(SlowElement owner) : FrameworkElementAutomationPeer(owner)
+    {
+        private T Slow<T>(T value)
+        {
+            ((SlowElement)Owner).Delay();
+            return value;
+        }
+
+        protected override string GetNameCore() => Slow(base.GetNameCore());
+
+        protected override string GetAutomationIdCore() => Slow(base.GetAutomationIdCore());
+
+        protected override string GetClassNameCore() => Slow(nameof(SlowElement));
+
+        protected override AutomationControlType GetAutomationControlTypeCore() => Slow(AutomationControlType.Custom);
+
+        protected override bool IsControlElementCore() => Slow(true);
+
+        protected override bool IsContentElementCore() => Slow(true);
+
+        protected override bool IsEnabledCore() => Slow(base.IsEnabledCore());
+
+        protected override bool IsKeyboardFocusableCore() => Slow(false);
+
+        protected override bool HasKeyboardFocusCore() => Slow(false);
+
+        protected override bool IsOffscreenCore() => Slow(base.IsOffscreenCore());
     }
 
     // Busy-spin between flag checks: a wait or sleep on an STA thread pumps messages inside the CLR, which

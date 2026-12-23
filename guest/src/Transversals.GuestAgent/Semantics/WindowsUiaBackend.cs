@@ -1,30 +1,58 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
-using System.Windows.Automation;
+using Interop.UIAutomationClient;
 using static Transversals.GuestAgent.Host.Win32.NativeMethods;
 
 namespace Transversals.GuestAgent.Semantics;
 
-public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBackend
+public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBackend, IDisposable
 {
     private const int SelectionTraversalLimit = 1000;
-    private readonly Dictionary<string, RegisteredElement> _elements = new(StringComparer.Ordinal);
-    private long _generation;
+    private static readonly IReadOnlyDictionary<string, object> NoElements = new Dictionary<string, object>();
 
-    // UI Automation calls into a window that stalls block for as long as the stall lasts, so UIA work runs on a
-    // deadline worker (TryRunWithDeadline). These bound each snapshot and each live call so one stays inside the
-    // host's 30 s request limit; they do not bound a whole request, so a multi-command batch can still exceed it
-    // (known limit).
-    /// <summary>Deadline for building one top-level window's tree.</summary>
+    // The current snapshot's RegisteredElements by id; releases their native elements when replaced or disposed.
+    private readonly UiaElementRegistry _registry = new(ReleaseRegistered);
+    private readonly object _gate = new();
+    private MtaWorker? _worker;
+    private bool _disposed;
+
+    // Created, warmed, and used only on the worker thread.
+    private IUIAutomation6? _readClient;
+    private IUIAutomation6? _writeClient;
+    private long _generation;
+    private int _valueReadBackCount;
+
+    // The native client bounds every call into a provider itself (ConnectionTimeout, TransactionTimeout), so a
+    // stalled provider fails the call with a timeout instead of holding it. The budgets below are cooperative:
+    // they are checked between elements and between windows, so one window or snapshot can overrun its budget by
+    // at most one element's reads. They do not bound a whole request, so a multi-command batch can still exceed
+    // the host's 30 s request limit (known limit).
+    /// <summary>Budget for building one top-level window's tree.</summary>
     internal TimeSpan WindowBudget { get; init; } = TimeSpan.FromSeconds(8);
 
-    /// <summary>Deadline for all window builds in one snapshot; windows left when it is spent are skipped.</summary>
+    /// <summary>Budget for all window builds in one snapshot; windows left when it is spent are skipped.</summary>
     internal TimeSpan SnapshotBudget { get; init; } = TimeSpan.FromSeconds(22);
 
-    /// <summary>Deadline for one live read or action on an element.</summary>
-    internal TimeSpan CallBudget { get; init; } = TimeSpan.FromSeconds(8);
+    /// <summary>Native client limit for connecting to a provider.</summary>
+    internal TimeSpan ConnectionTimeout { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>Native client limit for one call into a provider (reads, snapshots, and actions).</summary>
+    internal TimeSpan TransactionTimeout { get; init; } = TimeSpan.FromSeconds(4);
+
+    /// <summary>Native client limit for one value write, on its own client.</summary>
+    internal TimeSpan WriteTransactionTimeout { get; init; } = TimeSpan.FromSeconds(12);
+
+    /// <summary>
+    /// Budget for one live read or action, checked before each native call (a call already started runs to its
+    /// native timeout). Exception: once a value write has started, its confirmation (the wait and the one
+    /// read-back after a write timeout) still runs, since the write's outcome is otherwise unknown; worst case
+    /// is about LiveCallBudget + WriteTransactionTimeout + 2 x TransactionTimeout.
+    /// </summary>
+    internal TimeSpan LiveCallBudget { get; init; } = TimeSpan.FromSeconds(8);
+
+    /// <summary>How many post-timeout value read-backs this backend has made (for tests).</summary>
+    internal int ValueReadBackCount => Volatile.Read(ref _valueReadBackCount);
 
     public Task<SemanticNode> SnapshotAsync(CancellationToken cancellationToken) =>
         SnapshotAsync(new SemanticScope(), cancellationToken);
@@ -34,23 +62,133 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         ArgumentNullException.ThrowIfNull(scope);
         if (scope.MaxDepth is < 0 or > 64) throw new ArgumentOutOfRangeException(nameof(scope.MaxDepth));
         if (scope.MaxNodes is <= 0 or > 10_000) throw new ArgumentOutOfRangeException(nameof(scope.MaxNodes));
+        return RunOnClientThread(() => Snapshot(scope, cancellationToken), cancellationToken);
+    }
 
+    // Re-reads one element of the current snapshot: its current properties under the same id, no children,
+    // nothing registered.
+    public Task<SemanticNode> ReadAsync(string backendId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return RunOnClientThread(() => Read(backendId), cancellationToken);
+    }
+
+    public Task InteractAsync(string id, SemanticAction action, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        cancellationToken.ThrowIfCancellationRequested();
+        return RunOnClientThread(
+            () =>
+            {
+                Interact(id, action);
+                return true;
+            },
+            cancellationToken);
+    }
+
+    /// <summary>Releases the held native elements and clients and ends the worker thread.</summary>
+    public void Dispose()
+    {
+        MtaWorker? worker;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            worker = _worker;
+        }
+
+        // Queued after any work already accepted, so nothing still running uses a released element.
+        if (worker is null || !worker.TryPost(ReleaseNativeState)) ReleaseNativeState();
+        worker?.Dispose();
+    }
+
+    private Task<T> RunOnClientThread<T>(Func<T> work, CancellationToken cancellationToken)
+    {
+        MtaWorker worker;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            worker = _worker ??= new MtaWorker("UI Automation client");
+        }
+
+        return worker.InvokeAsync(work, cancellationToken);
+    }
+
+    // Reads, snapshots, and every action except value writes.
+    private IUIAutomation6 ReadClient => _readClient ??= CreateClient(TransactionTimeout);
+
+    // Value writes: a longer transaction timeout, so a provider that acknowledges a write late still succeeds.
+    private IUIAutomation6 WriteClient => _writeClient ??= CreateClient(WriteTransactionTimeout);
+
+    private const int ClassNotRegistered = unchecked((int)0x80040154); // REGDB_E_CLASSNOTREG
+
+    private IUIAutomation6 CreateClient(TimeSpan transactionTimeout)
+    {
+        // IUIAutomation6 (and so per-client timeouts) needs Windows 10 version 1809 or later. Report an older
+        // system as an unsupported capability rather than a cast failure (BACKEND_FAILURE).
+        object instance;
         try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            long generation = ++_generation;
-            _elements.Clear();
+            instance = new CUIAutomation8();
+        }
+        catch (COMException error) when (error.HResult == ClassNotRegistered)
+        {
+            throw UnsupportedWindowsVersion();
+        }
+
+        if (instance is not IUIAutomation6 client)
+        {
+            ReleaseQuietly(instance);
+            throw UnsupportedWindowsVersion();
+        }
+
+        client.ConnectionTimeout = Milliseconds(ConnectionTimeout);
+        client.TransactionTimeout = Milliseconds(transactionTimeout);
+        // As the managed client did: pattern calls do not move focus (the 'focus' action still calls SetFocus).
+        client.AutoSetFocus = 0;
+        // A cold client's first calls can fail (E_FAIL) when made concurrently; warm it here, on the thread that
+        // created it, before anything else uses it.
+        ReleaseQuietly(client.GetRootElement());
+        return client;
+    }
+
+    private static SemanticCapabilityException UnsupportedWindowsVersion() =>
+        new("UI Automation semantics require Windows 10 version 1809 or later (IUIAutomation6 is not available).");
+
+    private static uint Milliseconds(TimeSpan timeout) =>
+        (uint)Math.Clamp(Math.Ceiling(timeout.TotalMilliseconds), 1, uint.MaxValue);
+
+    private void ReleaseNativeState()
+    {
+        _registry.Dispose();
+        ReleaseQuietly(_readClient);
+        ReleaseQuietly(_writeClient);
+        _readClient = null;
+        _writeClient = null;
+    }
+
+    private SemanticNode Snapshot(SemanticScope scope, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        long generation = ++_generation;
+        // The previous snapshot's ids stop resolving as soon as a new snapshot starts, even if it fails.
+        _registry.Replace(NoElements);
+        Dictionary<string, object> published = new(StringComparer.Ordinal);
+        bool registered = false;
+        try
+        {
+            IUIAutomation6 client = ReadClient;
             Stopwatch snapshotClock = Stopwatch.StartNew();
 
-            AutomationElement desktop = AutomationElement.RootElement;
+            IUIAutomationElement desktop = client.GetRootElement();
             int remaining = scope.MaxNodes;
             HashSet<string> truncationReasons = new(StringComparer.Ordinal);
             int omittedNodes = 0;
             int buildIndex = 0;
-            WindowBuild rootBuild = new(generation, buildIndex, IntPtr.Zero, remaining: 0);
+            WindowBuild rootBuild = new(generation, buildIndex, IntPtr.Zero, remaining: 0, budget: TimeSpan.MaxValue);
             SemanticNode root = CreateNode(desktop, isTopLevel: true, rootBuild);
             root.Role = "Desktop";
-            Commit(rootBuild);
+            Commit(rootBuild, published);
             remaining--;
             bool requiresWindowMatch = scope.ProcessId is not null ||
                                        scope.WindowHandle is not null ||
@@ -71,15 +209,16 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                     continue;
                 }
 
-                // Once the snapshot budget is spent, the remaining windows are neither pinged nor started.
-                if (snapshotClock.Elapsed >= SnapshotBudget)
+                // Once the snapshot budget is spent, the remaining windows are neither pinged nor read.
+                TimeSpan snapshotLeft = SnapshotBudget - snapshotClock.Elapsed;
+                if (snapshotLeft <= TimeSpan.Zero)
                 {
                     unreadableCandidate |= RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes);
                     continue;
                 }
 
-                // UIA does not throw on a hung window; every call on it stalls for 10-30 s. Detect it up
-                // front with a cheap ping and skip it without touching UIA.
+                // A hung window makes every UIA call on it wait out the native timeouts. Detect it up front with a
+                // cheap ping and skip it without touching UIA.
                 uint threadId = GetWindowThreadProcessId(hwnd, out _);
                 WindowResponse response = hungThreads.Contains(threadId) ? WindowResponse.Hung : Ping(hwnd);
                 if (response == WindowResponse.Closed) continue;
@@ -90,36 +229,26 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                     continue;
                 }
 
-                // A stall that starts after the ping would hold UIA for as long as it lasts, so the window's UIA
-                // work runs on a deadline worker, within what is left of the snapshot budget. The window is built
-                // into its own state, committed only if the build finishes in time, so a skipped or abandoned
-                // window neither starves later windows nor leaves stale reasons or ids.
-                TimeSpan snapshotLeft = SnapshotBudget - snapshotClock.Elapsed;
-                WindowBuild build = new(generation, ++buildIndex, hwnd, remaining);
-                bool finished;
+                // The window is built into its own state, committed only if the build finishes, within what is
+                // left of the snapshot budget. A window that fails or runs out of budget is dropped whole (its
+                // elements released), so it leaves neither stale reasons nor ids.
+                WindowBuild build = new(
+                    generation,
+                    ++buildIndex,
+                    hwnd,
+                    remaining,
+                    snapshotLeft < WindowBudget ? snapshotLeft : WindowBudget);
                 (WindowBuildResult Result, SemanticNode? Node) built;
                 try
                 {
-                    finished = TryRunWithDeadline(
-                        () => BuildWindow(hwnd, desktop, scope, build, cancellationToken),
-                        snapshotLeft < WindowBudget ? snapshotLeft : WindowBudget,
-                        cancellationToken,
-                        out built);
+                    built = BuildWindow(client, hwnd, desktop, scope, build, cancellationToken);
                 }
-                catch (Exception error) when (IsSkippableElementError(error))
+                catch (Exception error) when (error is WindowBudgetExceededException || IsSkippableElementError(error))
                 {
-                    // A window that vanished or failed after the ping, or a UIA timeout inside it (skipped once
-                    // rather than per element). knownMatch: UIA confirmed the scope match before the failure.
-                    // A skipped window does not count as matched.
-                    unreadableCandidate |= RecordUnreadableWindow(
-                        hwnd, scope, truncationReasons, ref omittedNodes, knownMatch: build.ScopeMatched);
-                    continue;
-                }
-
-                if (!finished)
-                {
-                    // Overran its deadline: tell the abandoned worker to stop walking; its state is dropped.
-                    build.Abandoned = true;
+                    // Out of budget, a window that vanished or failed after the ping, or a UIA timeout inside it
+                    // (skipped once rather than per element). knownMatch: UIA confirmed the scope match before the
+                    // failure. A skipped window does not count as matched.
+                    ReleaseElements(build);
                     unreadableCandidate |= RecordUnreadableWindow(
                         hwnd, scope, truncationReasons, ref omittedNodes, knownMatch: build.ScopeMatched);
                     continue;
@@ -136,7 +265,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                     break;
                 }
 
-                Commit(build);
+                Commit(build, published);
                 remaining = build.Remaining;
                 truncationReasons.UnionWith(build.Reasons);
                 omittedNodes += build.OmittedNodes;
@@ -170,56 +299,53 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                 };
             }
 
-            return Task.FromResult(root);
+            _registry.Replace(published);
+            registered = true;
+            return root;
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
             throw Translate(error, "Could not capture the UI Automation snapshot.");
         }
+        finally
+        {
+            if (!registered)
+            {
+                foreach (object element in published.Values) ReleaseQuietly(element);
+            }
+        }
     }
 
-    public Task InteractAsync(string id, SemanticAction action, CancellationToken cancellationToken)
+    private SemanticNode Read(string backendId)
     {
-        ArgumentNullException.ThrowIfNull(action);
-        cancellationToken.ThrowIfCancellationRequested();
-
         try
         {
-            // Fast checks on this thread; no worker is started for a closed or already hung window.
+            Deadline deadline = LiveDeadline();
+            // Window checks first: no UIA call is made for a closed or already hung window.
+            RegisteredElement registered = LiveElement(backendId);
+            EnsureAttached(registered, ReadClient, deadline);
+            SemanticNode node = ReadNode(registered.Element, deadline);
+            node.Id = backendId;
+            if (registered.IsDesktopRoot) node.Role = "Desktop"; // as in the snapshot
+            return node;
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw Translate(error, "Could not read the UI Automation element.");
+        }
+    }
+
+    // A stalled action fails with TIMEOUT at the native timeout, but the provider may still complete it later
+    // (e.g. a stalled Invoke that eventually fires).
+    private void Interact(string id, SemanticAction action)
+    {
+        try
+        {
+            Deadline deadline = LiveDeadline();
+            // Window checks first: no UIA call is made for a closed or already hung window.
             RegisteredElement registered = LiveElement(id);
-            // On overrun the worker is abandoned and the caller gets TIMEOUT, but the action may still complete
-            // later (e.g. a stalled Invoke that eventually fires).
-            bool finished = TryRunWithDeadline(
-                () =>
-                {
-                    EnsureAttached(registered);
-                    Act(registered.Element, action);
-                    return true;
-                },
-                CallBudget,
-                cancellationToken,
-                out _);
-            if (finished) return Task.CompletedTask;
-
-            SemanticOperationTimeoutException overrun = DeadlineExceeded(CallBudget);
-            // A provider that applies a value write but stalls its acknowledgement (CLE: 10-11 s) outlasts the
-            // deadline before UIA's own TimeoutException, so SetValueTolerant's read-back never runs. Do one
-            // bounded read-back here instead: an exact (ordinal) match counts as success, as it does there.
-            // Anything else (mismatch, read failure, a second overrun) is the original TIMEOUT. Worst case is
-            // about 2 x CallBudget.
-            if (action.Value is not null &&
-                string.Equals(action.Kind.Trim(), "value", StringComparison.OrdinalIgnoreCase) &&
-                TryRunWithDeadline(
-                    () => ValueApplied(() => ReadValue(registered.Element), action.Value),
-                    CallBudget,
-                    cancellationToken,
-                    out bool applied) &&
-                applied)
-            {
-                return Task.CompletedTask;
-            }
-
-            throw overrun;
+            EnsureAttached(registered, ReadClient, deadline);
+            Act(registered, action, deadline);
         }
         catch (Exception error) when (error is not OperationCanceledException && error is not SemanticException)
         {
@@ -227,96 +353,209 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
     }
 
-    private static void Act(AutomationElement element, SemanticAction action)
+    private Deadline LiveDeadline()
     {
+        TimeSpan budget = LiveCallBudget;
+        return new Deadline(budget, () => new SemanticOperationTimeoutException(
+            $"UI Automation did not respond within {budget.TotalSeconds:0.#} s (the target may be slow or stalled)."));
+    }
+
+    private void Act(RegisteredElement registered, SemanticAction action, Deadline deadline)
+    {
+        IUIAutomationElement element = registered.Element;
         switch (action.Kind.Trim().ToLowerInvariant())
         {
             case "invoke":
-                Pattern<InvokePattern>(element, InvokePattern.Pattern, "Invoke").Invoke();
+            {
+                IUIAutomationInvokePattern invoke =
+                    Pattern<IUIAutomationInvokePattern>(element, UIA_PatternIds.UIA_InvokePatternId, "Invoke", deadline);
+                deadline.Call(invoke.Invoke);
                 break;
+            }
             case "value":
             {
                 if (action.Value is null) throw new SemanticProtocolException("Value actions require a value.");
-                ValuePattern valuePattern = Pattern<ValuePattern>(element, ValuePattern.Pattern, "Value");
-                SetValueTolerant(
-                    () => valuePattern.SetValue(action.Value),
-                    () => valuePattern.Current.Value,
-                    action.Value);
+                WriteValue(registered, action.Value, deadline);
                 break;
             }
             case "focus":
-                element.SetFocus();
+                deadline.Call(element.SetFocus);
                 break;
             case "toggle":
-                Pattern<TogglePattern>(element, TogglePattern.Pattern, "Toggle").Toggle();
+            {
+                IUIAutomationTogglePattern toggle =
+                    Pattern<IUIAutomationTogglePattern>(element, UIA_PatternIds.UIA_TogglePatternId, "Toggle", deadline);
+                deadline.Call(toggle.Toggle);
                 break;
+            }
             case "select":
-                Select(element, action.Value);
+                Select(element, action.Value, ReadClient, deadline);
                 break;
             case "expand":
-                Pattern<ExpandCollapsePattern>(element, ExpandCollapsePattern.Pattern, "Expand").Expand();
+            {
+                IUIAutomationExpandCollapsePattern expand = Pattern<IUIAutomationExpandCollapsePattern>(
+                    element, UIA_PatternIds.UIA_ExpandCollapsePatternId, "Expand", deadline);
+                deadline.Call(expand.Expand);
                 break;
+            }
             case "collapse":
-                Pattern<ExpandCollapsePattern>(element, ExpandCollapsePattern.Pattern, "Expand").Collapse();
+            {
+                IUIAutomationExpandCollapsePattern collapse = Pattern<IUIAutomationExpandCollapsePattern>(
+                    element, UIA_PatternIds.UIA_ExpandCollapsePatternId, "Expand", deadline);
+                deadline.Call(collapse.Collapse);
                 break;
+            }
             case "scroll":
-                Scroll(element, action.Value);
+                Scroll(element, action.Value, deadline);
                 break;
             case "scrollintoview":
-                Pattern<ScrollItemPattern>(element, ScrollItemPattern.Pattern, "ScrollIntoView").ScrollIntoView();
+            {
+                IUIAutomationScrollItemPattern scrollItem = Pattern<IUIAutomationScrollItemPattern>(
+                    element, UIA_PatternIds.UIA_ScrollItemPatternId, "ScrollIntoView", deadline);
+                deadline.Call(scrollItem.ScrollIntoView);
                 break;
+            }
             case "close":
-                Pattern<WindowPattern>(element, WindowPattern.Pattern, "Window").Close();
+            {
+                IUIAutomationWindowPattern window =
+                    Pattern<IUIAutomationWindowPattern>(element, UIA_PatternIds.UIA_WindowPatternId, "Window", deadline);
+                deadline.Call(window.Close);
                 break;
+            }
             case "minimize":
             {
-                WindowPattern window = Pattern<WindowPattern>(element, WindowPattern.Pattern, "Window");
-                if (!window.Current.CanMinimize)
+                IUIAutomationWindowPattern window =
+                    Pattern<IUIAutomationWindowPattern>(element, UIA_PatternIds.UIA_WindowPatternId, "Window", deadline);
+                if (deadline.Call(() => window.CurrentCanMinimize) == 0)
                     throw new SemanticCapabilityException("The window cannot be minimized.");
-                window.SetWindowVisualState(WindowVisualState.Minimized);
+                deadline.Call(() => window.SetWindowVisualState(WindowVisualState.WindowVisualState_Minimized));
                 break;
             }
             case "maximize":
             {
-                WindowPattern window = Pattern<WindowPattern>(element, WindowPattern.Pattern, "Window");
-                if (!window.Current.CanMaximize)
+                IUIAutomationWindowPattern window =
+                    Pattern<IUIAutomationWindowPattern>(element, UIA_PatternIds.UIA_WindowPatternId, "Window", deadline);
+                if (deadline.Call(() => window.CurrentCanMaximize) == 0)
                     throw new SemanticCapabilityException("The window cannot be maximized.");
-                window.SetWindowVisualState(WindowVisualState.Maximized);
+                deadline.Call(() => window.SetWindowVisualState(WindowVisualState.WindowVisualState_Maximized));
                 break;
             }
             case "restore":
-                Pattern<WindowPattern>(element, WindowPattern.Pattern, "Window")
-                    .SetWindowVisualState(WindowVisualState.Normal);
+            {
+                IUIAutomationWindowPattern window =
+                    Pattern<IUIAutomationWindowPattern>(element, UIA_PatternIds.UIA_WindowPatternId, "Window", deadline);
+                deadline.Call(() => window.SetWindowVisualState(WindowVisualState.WindowVisualState_Normal));
                 break;
+            }
             default:
                 throw new SemanticCapabilityException($"Unknown semantic action '{action.Kind}'.");
         }
     }
 
+    // The write goes through the write client (its longer timeout lets a late acknowledgement succeed), on an
+    // element obtained through that client. If the write still times out, one read-back through the read client
+    // on the snapshot's element decides it (see SetValueTolerant). Every call up to and including SetValue
+    // starts only within the live budget; the confirmation after a timed-out write does not check it (see
+    // LiveCallBudget).
+    private void WriteValue(RegisteredElement registered, string expected, Deadline deadline)
+    {
+        IUIAutomationElement writable = AcquireForWrite(registered, deadline);
+        try
+        {
+            IUIAutomationValuePattern valuePattern = Pattern<IUIAutomationValuePattern>(
+                writable, UIA_PatternIds.UIA_ValuePatternId, "Value", deadline);
+            deadline.Check();
+            SetValueTolerant(
+                () => valuePattern.SetValue(expected),
+                () =>
+                {
+                    WaitForStalledCallToEnd(registered);
+                    Interlocked.Increment(ref _valueReadBackCount);
+                    return ReadValue(registered.Element);
+                },
+                expected);
+        }
+        finally
+        {
+            ReleaseQuietly(writable);
+        }
+    }
+
+    // The element as the write client sees it. Elements keep the timeouts of the client that produced them, so
+    // the snapshot's (read-client) element would write under the read timeout. The runtime id comes from the
+    // snapshot's element (read client); the parent and the element itself come from the write client, and a
+    // top-level window or the desktop root is fetched by handle or as the root. If the write client cannot
+    // produce the element, the call fails: falling back to the read-client element would silently apply the
+    // wrong timeout.
+    private IUIAutomationElement AcquireForWrite(RegisteredElement registered, Deadline deadline)
+    {
+        IUIAutomation6 client = WriteClient;
+        if (registered.IsTopLevel)
+        {
+            return registered.Window == IntPtr.Zero
+                ? deadline.Call(client.GetRootElement)
+                : deadline.Call(() => client.ElementFromHandle(registered.Window));
+        }
+
+        int[] runtimeId = deadline.Call(registered.Element.GetRuntimeId);
+        IUIAutomationElement? parent = deadline.Call(() => client.RawViewWalker.GetParentElement(registered.Element));
+        if (parent is null)
+            throw new SemanticBackendException("UI Automation could not reach the element's parent for the write.");
+        try
+        {
+            IUIAutomationElement? found = deadline.Call(() => parent.FindFirst(
+                TreeScope.TreeScope_Children,
+                client.CreatePropertyCondition(UIA_PropertyIds.UIA_RuntimeIdPropertyId, runtimeId)));
+            return found ?? throw new SemanticElementUnavailableException(
+                "The UI Automation element is no longer in its window.");
+        }
+        finally
+        {
+            ReleaseQuietly(parent);
+        }
+    }
+
     private enum WindowBuildResult { NotMatched, NoNodeBudget, Built }
 
-    // Runs on a deadline worker: touches only its arguments, never the backend's fields.
+    // Touches only its arguments, never the backend's fields. The window budget is checked before each native
+    // call, so a window overruns it by at most one call.
     private static (WindowBuildResult Result, SemanticNode? Node) BuildWindow(
+        IUIAutomation6 client,
         IntPtr hwnd,
-        AutomationElement desktop,
+        IUIAutomationElement desktop,
         SemanticScope scope,
         WindowBuild build,
         CancellationToken cancellationToken)
     {
-        AutomationElement window = AutomationElement.FromHandle(hwnd);
-        // Zero-area windows (e.g. Parallels prl_cc_* helpers) are not in UIA's control view.
-        if (IsEmpty(window.Current.BoundingRectangle)) return (WindowBuildResult.NotMatched, null);
-        // A window UIA nests under another window is not top-level; the scoped handle is taken as the root
-        // child whatever its UIA parent.
-        if (scope.WindowHandle is null && !IsDesktopChild(window, desktop)) return (WindowBuildResult.NotMatched, null);
-        if (!WindowMatches(window, scope)) return (WindowBuildResult.NotMatched, null);
-        build.ScopeMatched = true;
-        if (build.Remaining <= 0) return (WindowBuildResult.NoNodeBudget, null);
-        return (WindowBuildResult.Built, BuildTree(window, depth: 0, scope.MaxDepth, build, cancellationToken));
+        Deadline deadline = build.Deadline;
+        IUIAutomationElement window = deadline.Call(() => client.ElementFromHandle(hwnd));
+        bool kept = false;
+        try
+        {
+            // Zero-area windows (e.g. Parallels prl_cc_* helpers) are not in UIA's control view.
+            if (IsEmpty(deadline.Call(() => window.CurrentBoundingRectangle))) return (WindowBuildResult.NotMatched, null);
+            // A window UIA nests under another window is not top-level; the scoped handle is taken as the root
+            // child whatever its UIA parent.
+            if (scope.WindowHandle is null && !IsDesktopChild(client, window, desktop, deadline))
+                return (WindowBuildResult.NotMatched, null);
+            if (!WindowMatches(window, scope, deadline)) return (WindowBuildResult.NotMatched, null);
+            build.ScopeMatched = true;
+            if (build.Remaining <= 0) return (WindowBuildResult.NoNodeBudget, null);
+            IUIAutomationTreeWalker walker = deadline.Call(() => client.ControlViewWalker);
+            // From here the window element is registered by BuildTree (or released with the build on failure).
+            kept = true;
+            return (WindowBuildResult.Built, BuildTree(walker, window, depth: 0, scope.MaxDepth, build, cancellationToken));
+        }
+        finally
+        {
+            // Not matched, or failed before the walk: nothing registered it.
+            if (!kept) ReleaseQuietly(window);
+        }
     }
 
     private static SemanticNode? BuildTree(
-        AutomationElement element,
+        IUIAutomationTreeWalker walker,
+        IUIAutomationElement element,
         int depth,
         int maxDepth,
         WindowBuild build,
@@ -324,18 +563,17 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     {
         if (build.Remaining <= 0) return null;
         cancellationToken.ThrowIfCancellationRequested();
-        // A worker that recovers after its deadline stops here instead of walking on; its result is dropped.
-        if (build.Abandoned) throw new OperationCanceledException("The window build was abandoned at its deadline.");
 
         SemanticNode node = CreateNode(element, isTopLevel: depth == 0, build);
         build.Remaining--;
-        using IEnumerator<AutomationElement> children = Children(element).GetEnumerator();
+        using IEnumerator<IUIAutomationElement> children = Children(walker, element, build.Deadline).GetEnumerator();
         if (depth >= maxDepth)
         {
             if (TryMoveNext(children, build.Reasons))
             {
                 build.Reasons.Add("maxDepth");
                 build.OmittedNodes++;
+                ReleaseQuietly(children.Current); // the walk stops here
             }
             return node;
         }
@@ -346,18 +584,19 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             {
                 build.Reasons.Add("maxNodes");
                 build.OmittedNodes++;
+                ReleaseQuietly(children.Current); // the walk stops here
                 break;
             }
 
             SemanticNode? childNode;
             try
             {
-                childNode = BuildTree(children.Current, depth + 1, maxDepth, build, cancellationToken);
+                childNode = BuildTree(walker, children.Current, depth + 1, maxDepth, build, cancellationToken);
             }
             catch (Exception error) when (IsSkippableWithinWindow(error))
             {
-                // Only this child's own read can fail here (its children handle their own errors); any id
-                // it registered is never returned, and _elements is cleared at the next snapshot.
+                // Only this child's own read can fail here (its children handle their own errors), so it was not
+                // registered. It is not released: the walk continues from it to its next sibling.
                 build.Reasons.Add("elementError");
                 build.OmittedNodes++;
                 continue;
@@ -369,61 +608,31 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         return node;
     }
 
-    // Re-reads one element of the current snapshot: its current properties under the same id, no children,
-    // nothing registered.
-    public Task<SemanticNode> ReadAsync(string backendId, CancellationToken cancellationToken)
+    private static SemanticNode CreateNode(IUIAutomationElement element, bool isTopLevel, WindowBuild build)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            // Fast checks on this thread; no worker is started for a closed or already hung window.
-            RegisteredElement registered = LiveElement(backendId);
-            if (!TryRunWithDeadline(
-                    () =>
-                    {
-                        EnsureAttached(registered);
-                        return ReadNode(registered.Element);
-                    },
-                    CallBudget,
-                    cancellationToken,
-                    out SemanticNode node))
-            {
-                throw DeadlineExceeded(CallBudget);
-            }
-
-            node.Id = backendId;
-            if (registered.IsDesktopRoot) node.Role = "Desktop"; // as in the snapshot
-            return Task.FromResult(node);
-        }
-        catch (Exception error) when (error is not OperationCanceledException)
-        {
-            throw Translate(error, "Could not read the UI Automation element.");
-        }
-    }
-
-    private static SemanticNode CreateNode(AutomationElement element, bool isTopLevel, WindowBuild build)
-    {
-        SemanticNode node = ReadNode(element);
+        SemanticNode node = ReadNode(element, build.Deadline);
         node.Id = build.NextId();
         build.Elements[node.Id] = new RegisteredElement(
             element, build.Window, isTopLevel, new IntPtr(node.WindowHandle ?? 0));
         return node;
     }
 
-    // Publishes a finished build's elements; called on the snapshot thread only.
-    private void Commit(WindowBuild build)
+    // Adds a finished build's elements to the snapshot's map, registered when the snapshot completes.
+    private static void Commit(WindowBuild build, Dictionary<string, object> published)
     {
-        foreach ((string id, RegisteredElement registered) in build.Elements) _elements[id] = registered;
+        foreach ((string id, RegisteredElement registered) in build.Elements) published[id] = registered;
     }
 
-    // One window's tree, built (possibly on a deadline worker) into its own state. The snapshot merges it only
-    // if the build finished in time, so an abandoned worker writes only into this object, which is dropped.
-    private sealed class WindowBuild(long generation, int index, IntPtr window, int remaining)
+    // A dropped build's elements are never registered; release them now.
+    private static void ReleaseElements(WindowBuild build)
+    {
+        foreach (RegisteredElement registered in build.Elements.Values) ReleaseQuietly(registered);
+    }
+
+    // One window's tree, built into its own state. The snapshot merges it only if the build finishes.
+    private sealed class WindowBuild(long generation, int index, IntPtr window, int remaining, TimeSpan budget)
     {
         private int _sequence;
-        // Shared between the snapshot thread and a worker that may still be running after its deadline.
-        private volatile bool _scopeMatched;
-        private volatile bool _abandoned;
 
         public IntPtr Window { get; } = window;
         public int Remaining { get; set; } = remaining;
@@ -433,120 +642,101 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
 
         /// <summary>Set once UIA confirms the window matches the scope (by its UIA name, which can differ
         /// from the Win32 title), so a later failure is still reported.</summary>
-        public bool ScopeMatched
-        {
-            get => _scopeMatched;
-            set => _scopeMatched = value;
-        }
+        public bool ScopeMatched { get; set; }
 
-        /// <summary>Set by the snapshot thread when the build overruns; the worker stops at the next node.</summary>
-        public bool Abandoned
-        {
-            get => _abandoned;
-            set => _abandoned = value;
-        }
+        public Deadline Deadline { get; } = new(budget, () => new WindowBudgetExceededException());
 
         // Unique within the snapshot: each build has its own index.
         public string NextId() => $"uia-{generation:x}-{index:x}.{_sequence++:x}-{Guid.NewGuid():N}";
     }
 
-    /// <summary>
-    /// Runs <paramref name="work"/> under a deadline (see <see cref="TryRunWithDeadline{T}"/>); on overrun throws
-    /// <see cref="SemanticOperationTimeoutException"/> (TIMEOUT). Must not reference UIA types so it is callable
-    /// where UIA is unavailable (tests). Not overloaded: tests find it by name.
-    /// </summary>
-    internal static T RunWithDeadline<T>(Func<T> work, TimeSpan budget) =>
-        TryRunWithDeadline(work, budget, CancellationToken.None, out T result) ? result : throw DeadlineExceeded(budget);
-
-    private static SemanticOperationTimeoutException DeadlineExceeded(TimeSpan budget) =>
-        new($"UI Automation did not respond within {budget.TotalSeconds:0.#} s (the target may be stalled).");
+    // A window build ran past its budget; the snapshot skips the window as unreadable.
+    private sealed class WindowBudgetExceededException()
+        : Exception("The window build ran past its budget.");
 
     /// <summary>
-    /// Runs <paramref name="work"/> on a new dedicated background thread (not the thread pool, which blocked
-    /// threads would starve) and waits up to <paramref name="budget"/>. Returns true with the result if it
-    /// finishes in time; a worker exception is rethrown unchanged. Returns false on overrun (a non-positive
-    /// budget starts no thread) and abandons the thread: it may finish later, but it only writes into its own
-    /// outcome object, which nobody reads. Throws OperationCanceledException if the token is cancelled first.
-    /// A background thread does not keep the process alive.
+    /// A cooperative deadline, checked before each native call: a call already started may run past it (each is
+    /// capped by the native client's timeouts), but no call starts after it. When spent, Check throws the
+    /// exception the owner chose (TIMEOUT for a live call, a skipped window for a build).
     /// </summary>
-    private static bool TryRunWithDeadline<T>(
-        Func<T> work,
-        TimeSpan budget,
-        CancellationToken cancellationToken,
-        out T result)
+    private sealed class Deadline(TimeSpan budget, Func<Exception> expired)
     {
-        ArgumentNullException.ThrowIfNull(work);
-        cancellationToken.ThrowIfCancellationRequested();
-        result = default!;
-        if (budget <= TimeSpan.Zero) return false;
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
 
-        DeadlineOutcome<T> outcome = new();
-        Thread worker = new(() =>
-        {
-            try
-            {
-                outcome.Result = work();
-            }
-            catch (Exception error)
-            {
-                // Caught so an abandoned worker's failure never surfaces as an unhandled exception.
-                outcome.Failure = ExceptionDispatchInfo.Capture(error);
-            }
-            finally
-            {
-                // The caller disposes Done only after seeing it set; for an abandoned worker it never does, since
-                // the worker may still set it (the finalizer frees it then).
-                outcome.Done.Set();
-            }
-        })
-        {
-            IsBackground = true,
-            Name = "UI Automation deadline worker",
-        };
-        worker.Start();
+        /// <summary>Never spent.</summary>
+        public static Deadline None { get; } = new(TimeSpan.MaxValue, () => new InvalidOperationException());
 
-        bool completed = cancellationToken.CanBeCanceled
-            ? WaitHandle.WaitAny([outcome.Done, cancellationToken.WaitHandle], budget) == 0
-            : outcome.Done.WaitOne(budget);
-        if (!completed)
+        public void Check()
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            return false;
+            if (_clock.Elapsed >= budget) throw expired();
         }
 
-        // Done was set after the worker's writes, so they are visible here. The worker is finished with Done (a
-        // Set still returning is safe: the SafeHandle is ref-counted), so it can be disposed.
-        ExceptionDispatchInfo? failure = outcome.Failure;
-        result = outcome.Result!;
-        outcome.Done.Dispose();
-        failure?.Throw();
-        return true;
+        public T Call<T>(Func<T> call)
+        {
+            Check();
+            return call();
+        }
+
+        public void Call(Action call)
+        {
+            Check();
+            call();
+        }
     }
 
-    private sealed class DeadlineOutcome<T>
+    // After a write times out, the provider's UI thread is usually still inside SetValue. A read-back sent now
+    // queues behind it, and a queued call can fail well before its own transaction timeout (measured: after
+    // ~1 s, while ~2 s of stall remained), leaving an applied write reported as TIMEOUT. So first wait, up to
+    // TransactionTimeout, for the element's window thread to answer a WM_NULL (it cannot while the call holds it);
+    // the read-back then runs on a free thread. Best effort: if the window does not answer, read back anyway.
+    private void WaitForStalledCallToEnd(RegisteredElement registered)
     {
-        public T? Result { get; set; }
-        public ExceptionDispatchInfo? Failure { get; set; }
-        public ManualResetEvent Done { get; } = new(false);
+        IntPtr hwnd = registered.OwnHandle != IntPtr.Zero ? registered.OwnHandle : registered.Window;
+        if (hwnd == IntPtr.Zero) return;
+        _ = SendMessageTimeout(
+            hwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG | SMTO_BLOCK, Milliseconds(TransactionTimeout), out _);
     }
 
-    private static string? ReadValue(AutomationElement element) =>
-        ((ValuePattern)element.GetCurrentPattern(ValuePattern.Pattern)).Current.Value;
+    // The read-back after a timed-out write: confirming a write already made is not cut off by the live budget.
+    private static string? ReadValue(IUIAutomationElement element) =>
+        Pattern<IUIAutomationValuePattern>(element, UIA_PatternIds.UIA_ValuePatternId, "Value", Deadline.None)
+            .CurrentValue;
 
     // An element registered by a snapshot: its top-level window (zero for the desktop root) and whether it is
     // that window (or the desktop root) itself.
     // OwnHandle: the element's own HWND when it is window-backed (e.g. a WinForms/VCL control), else zero.
-    private sealed record RegisteredElement(AutomationElement Element, IntPtr Window, bool IsTopLevel, IntPtr OwnHandle)
+    private sealed record RegisteredElement(
+        IUIAutomationElement Element,
+        IntPtr Window,
+        bool IsTopLevel,
+        IntPtr OwnHandle)
     {
         public bool IsDesktopRoot => IsTopLevel && Window == IntPtr.Zero;
     }
 
-    // Order: stale id -> window liveness (here, on the caller's thread) -> detachment (EnsureAttached, on the
-    // deadline worker). UIA keeps answering for a cached element after it is removed from its parent or its
-    // window closes, so read/act would silently hit a ghost.
+    private static void ReleaseRegistered(object item) =>
+        Marshal.ReleaseComObject(item is RegisteredElement registered ? registered.Element : item);
+
+    private static void ReleaseQuietly(object? item)
+    {
+        if (item is null) return;
+        try
+        {
+            object native = item is RegisteredElement registered ? registered.Element : item;
+            if (Marshal.IsComObject(native)) Marshal.ReleaseComObject(native);
+        }
+        catch (Exception)
+        {
+            // Releasing is best effort; the finalizer releases anything left.
+        }
+    }
+
+    // Order: stale id -> window liveness (no UIA call) -> detachment (EnsureAttached). UIA keeps answering for a
+    // cached element after it is removed from its parent or its window closes, so read/act would silently hit a
+    // ghost.
     private RegisteredElement LiveElement(string backendId)
     {
-        if (!_elements.TryGetValue(backendId, out RegisteredElement? registered))
+        if (_registry.Get(backendId) is not RegisteredElement registered)
             throw new SemanticStaleReferenceException("The UI Automation element is not in the current snapshot.");
         EnsureWindowAvailable(registered);
         return registered;
@@ -559,7 +749,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             // Neither call sends a message, so both are safe on a hung window.
             if (!IsWindow(registered.Window))
                 throw new SemanticElementUnavailableException("The UI Automation element's window has closed.");
-            // Fail fast instead of stalling 10-30 s in UIA (and again in the read or action that follows).
+            // Fail fast instead of waiting out the native timeouts (and again in the read or action that follows).
             if (IsHungAppWindow(registered.Window))
                 throw new SemanticOperationTimeoutException("The UI Automation element's window is not responding.");
         }
@@ -570,93 +760,122 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             throw new SemanticElementUnavailableException("The UI Automation element's control has been destroyed.");
     }
 
-    // The element is still a child of its parent (top-level window and desktop nodes are not checked).
-    // FindFirst filters by the control view (the default cache request's TreeFilter); every registered element
-    // was found through the control view, so while attached it is among its raw parent's control-view
-    // children. Unexpected failures fail open (treated as attached), except a timeout, which propagates
-    // (translated to TIMEOUT by the caller).
-    private static void EnsureAttached(RegisteredElement registered)
+    // The element is still a child of its parent: found again among its raw parent's children, by runtime id.
+    // Every registered element was found through the control view, so while attached it is among its raw
+    // parent's children. Not found: ELEMENT_UNAVAILABLE. Top-level window and desktop nodes are not checked.
+    // Unexpected failures fail open (treated as attached), except a timeout (TIMEOUT) and a spent live budget.
+    // The parent and the element found are released at once; other transient objects (patterns, conditions,
+    // walkers) are left to the finalizer, which can release them from any thread since this client lives in the MTA.
+    private static void EnsureAttached(RegisteredElement registered, IUIAutomation6 client, Deadline deadline)
     {
         if (registered.IsTopLevel) return;
-        AutomationElement element = registered.Element;
-        AutomationElement? found;
+        IUIAutomationElement element = registered.Element;
+        IUIAutomationElement? parent = null;
+        IUIAutomationElement? found;
         try
         {
-            AutomationElement? parent = TreeWalker.RawViewWalker.GetParent(element);
+            parent = deadline.Call(() => client.RawViewWalker.GetParentElement(element));
             if (parent is null) return;
-            found = parent.FindFirst(
-                TreeScope.Children,
-                new PropertyCondition(AutomationElement.RuntimeIdProperty, element.GetRuntimeId()));
+            int[] runtimeId = deadline.Call(element.GetRuntimeId);
+            found = deadline.Call(() => parent.FindFirst(
+                TreeScope.TreeScope_Children,
+                client.CreatePropertyCondition(UIA_PropertyIds.UIA_RuntimeIdPropertyId, runtimeId)));
         }
-        catch (ElementNotAvailableException error)
+        catch (Exception error) when (UiaErrorTranslator.IsElementUnavailable(error))
         {
             throw new SemanticElementUnavailableException("The UI Automation element is no longer available.", error);
         }
-        catch (Exception error) when (error is not OperationCanceledException and not TimeoutException)
+        catch (Exception error) when (error is not OperationCanceledException &&
+                                      error is not SemanticException &&
+                                      !UiaErrorTranslator.IsTimeout(error))
         {
             return;
+        }
+        finally
+        {
+            ReleaseQuietly(parent);
         }
 
         if (found is null)
             throw new SemanticElementUnavailableException("The UI Automation element is no longer in its window.");
+        ReleaseQuietly(found);
     }
 
-    // Reads an element's properties and capabilities into a node without an id; does not touch _elements.
-    private static SemanticNode ReadNode(AutomationElement element)
+    // Reads an element's properties and capabilities into a node without an id; does not register anything. The
+    // deadline is checked before each native call.
+    private static SemanticNode ReadNode(IUIAutomationElement element, Deadline deadline)
     {
-        AutomationElement.AutomationElementInformation current = element.Current;
         SemanticNode node = new()
         {
-            Role = Role(current.ControlType),
-            Name = EmptyToNull(current.Name),
-            AutomationId = EmptyToNull(current.AutomationId),
-            ClassName = EmptyToNull(current.ClassName),
-            ProcessId = current.ProcessId,
-            WindowHandle = current.NativeWindowHandle == 0 ? null : current.NativeWindowHandle,
-            IsEnabled = current.IsEnabled,
-            IsOffscreen = current.IsOffscreen,
-            HasKeyboardFocus = current.HasKeyboardFocus,
+            Role = Role(deadline.Call(() => element.CurrentControlType)),
+            Name = EmptyToNull(deadline.Call(() => element.CurrentName)),
+            AutomationId = EmptyToNull(deadline.Call(() => element.CurrentAutomationId)),
+            ClassName = EmptyToNull(deadline.Call(() => element.CurrentClassName)),
+            ProcessId = deadline.Call(() => element.CurrentProcessId),
+            WindowHandle = NativeWindowHandle(element, deadline),
+            IsEnabled = deadline.Call(() => element.CurrentIsEnabled) != 0,
+            IsOffscreen = deadline.Call(() => element.CurrentIsOffscreen) != 0,
+            HasKeyboardFocus = deadline.Call(() => element.CurrentHasKeyboardFocus) != 0,
         };
 
-        if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object? valuePattern))
+        if (PatternOrNull<IUIAutomationValuePattern>(element, UIA_PatternIds.UIA_ValuePatternId, deadline)
+            is { } valuePattern)
         {
-            node.Value = EmptyToNull(ReadOrNull(() => ((ValuePattern)valuePattern).Current.Value));
+            node.Value = EmptyToNull(ReadOrNull(() => deadline.Call(() => valuePattern.CurrentValue)));
             node.Capabilities.Add("Value");
         }
 
-        if (element.TryGetCurrentPattern(TextPattern.Pattern, out object? textPattern))
+        if (PatternOrNull<IUIAutomationTextPattern>(element, UIA_PatternIds.UIA_TextPatternId, deadline)
+            is { } textPattern)
         {
-            string? text = ReadOrNull(() => ((TextPattern)textPattern).DocumentRange.GetText(4096))?.TrimEnd('\r', '\n');
+            string? text = ReadOrNull(() => ReadText(textPattern, deadline))?.TrimEnd('\r', '\n');
             node.Text = EmptyToNull(text);
         }
 
-        AddCapability<InvokePattern>(element, InvokePattern.Pattern, "Invoke", node);
-        AddCapability<TogglePattern>(element, TogglePattern.Pattern, "Toggle", node);
-        AddCapability<SelectionItemPattern>(element, SelectionItemPattern.Pattern, "Select", node);
-        AddCapability<SelectionPattern>(element, SelectionPattern.Pattern, "Select", node);
-        AddCapability<ExpandCollapsePattern>(element, ExpandCollapsePattern.Pattern, "Expand", node);
-        AddCapability<ScrollPattern>(element, ScrollPattern.Pattern, "Scroll", node);
-        AddCapability<ScrollItemPattern>(element, ScrollItemPattern.Pattern, "ScrollIntoView", node);
-        AddCapability<WindowPattern>(element, WindowPattern.Pattern, "Window", node);
-        if (current.IsKeyboardFocusable) node.Capabilities.Add("Focus");
+        AddCapability(element, UIA_PatternIds.UIA_InvokePatternId, "Invoke", node, deadline);
+        AddCapability(element, UIA_PatternIds.UIA_TogglePatternId, "Toggle", node, deadline);
+        AddCapability(element, UIA_PatternIds.UIA_SelectionItemPatternId, "Select", node, deadline);
+        AddCapability(element, UIA_PatternIds.UIA_SelectionPatternId, "Select", node, deadline);
+        AddCapability(element, UIA_PatternIds.UIA_ExpandCollapsePatternId, "Expand", node, deadline);
+        AddCapability(element, UIA_PatternIds.UIA_ScrollPatternId, "Scroll", node, deadline);
+        AddCapability(element, UIA_PatternIds.UIA_ScrollItemPatternId, "ScrollIntoView", node, deadline);
+        AddCapability(element, UIA_PatternIds.UIA_WindowPatternId, "Window", node, deadline);
+        if (deadline.Call(() => element.CurrentIsKeyboardFocusable) != 0) node.Capabilities.Add("Focus");
 
         return node;
     }
 
-    private static void AddCapability<T>(
-        AutomationElement element,
-        AutomationPattern pattern,
-        string capability,
-        SemanticNode node)
+    private static string? ReadText(IUIAutomationTextPattern textPattern, Deadline deadline)
     {
-        if (element.TryGetCurrentPattern(pattern, out _) && !node.Capabilities.Contains(capability))
-            node.Capabilities.Add(capability);
+        IUIAutomationTextRange range = deadline.Call(() => textPattern.DocumentRange);
+        return deadline.Call(() => range.GetText(4096));
     }
 
-    // Some providers (e.g. DevExpress password edits) expose Value/Text patterns but refuse the read
-    // with InvalidOperationException. Treat that as "no readable content" so one node cannot fail the
-    // whole snapshot. ElementNotAvailableException (ELEMENT_UNAVAILABLE) and COMException derive from
-    // SystemException, not InvalidOperationException, so both still propagate.
+    // The handle as the managed client reported it: a 32-bit value, sign-extended.
+    private static long? NativeWindowHandle(IUIAutomationElement element, Deadline deadline)
+    {
+        int handle = unchecked((int)deadline.Call(() => element.CurrentNativeWindowHandle).ToInt64());
+        return handle == 0 ? null : handle;
+    }
+
+    private static void AddCapability(
+        IUIAutomationElement element,
+        int patternId,
+        string capability,
+        SemanticNode node,
+        Deadline deadline)
+    {
+        if (deadline.Call(() => element.GetCurrentPattern(patternId)) is not null &&
+            !node.Capabilities.Contains(capability))
+        {
+            node.Capabilities.Add(capability);
+        }
+    }
+
+    // Some providers (e.g. DevExpress password edits) expose Value/Text patterns but refuse the read with
+    // InvalidOperationException (UIA_E_INVALIDOPERATION). Treat that as "no readable content" so one node cannot
+    // fail the whole snapshot. A vanished element (UIA_E_ELEMENTNOTAVAILABLE) or any other COMException still
+    // propagates.
     // Internal for tests; must not reference UIA types so it is callable where UIA is unavailable.
     internal static string? ReadOrNull(Func<string?> read)
     {
@@ -670,9 +889,10 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
     }
 
-    // Some providers (e.g. DevExpress edits) apply the write but never acknowledge it, so UIA times out
-    // afterwards. On timeout, read the value back: if it equals what was written, the write succeeded.
-    // Otherwise the exception filter is false and the original TimeoutException propagates unchanged.
+    // Some providers (e.g. DevExpress edits) apply the write but acknowledge it only after the client's timeout.
+    // On a timeout (UIA_E_TIMEOUT, as TimeoutException or COMException), read the value back once: if it equals
+    // what was written, the write succeeded. Otherwise the exception filter is false and the original exception
+    // propagates unchanged.
     // Internal for tests; must not reference UIA types so it is callable where UIA is unavailable.
     internal static void SetValueTolerant(Action set, Func<string?> read, string expected)
     {
@@ -680,12 +900,12 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         {
             set();
         }
-        catch (TimeoutException) when (ValueApplied(read, expected))
+        catch (Exception error) when (UiaErrorTranslator.IsTimeout(error) && ValueApplied(read, expected))
         {
         }
     }
 
-    // Any read failure means "not confirmed".
+    // Exact (ordinal) match only; any read failure means "not confirmed".
     private static bool ValueApplied(Func<string?> read, string expected)
     {
         try
@@ -698,70 +918,81 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
     }
 
-    private static T Pattern<T>(AutomationElement element, AutomationPattern pattern, string capability)
-    {
-        if (!element.TryGetCurrentPattern(pattern, out object? implementation) || implementation is not T typed)
-            throw new SemanticCapabilityException($"The element does not expose the '{capability}' UI Automation pattern.");
-        return typed;
-    }
+    private static T? PatternOrNull<T>(IUIAutomationElement element, int patternId, Deadline deadline) where T : class =>
+        deadline.Call(() => element.GetCurrentPattern(patternId)) as T;
 
-    private static void Scroll(AutomationElement element, string? direction)
+    private static T Pattern<T>(IUIAutomationElement element, int patternId, string capability, Deadline deadline)
+        where T : class =>
+        PatternOrNull<T>(element, patternId, deadline) ??
+        throw new SemanticCapabilityException($"The element does not expose the '{capability}' UI Automation pattern.");
+
+    private static void Scroll(IUIAutomationElement element, string? direction, Deadline deadline)
     {
         (bool vertical, ScrollAmount amount) = direction?.Trim().ToLowerInvariant() switch
         {
-            "up" => (true, ScrollAmount.SmallDecrement),
-            "down" => (true, ScrollAmount.SmallIncrement),
-            "pageup" => (true, ScrollAmount.LargeDecrement),
-            "pagedown" => (true, ScrollAmount.LargeIncrement),
-            "left" => (false, ScrollAmount.SmallDecrement),
-            "right" => (false, ScrollAmount.SmallIncrement),
-            "pageleft" => (false, ScrollAmount.LargeDecrement),
-            "pageright" => (false, ScrollAmount.LargeIncrement),
+            "up" => (true, ScrollAmount.ScrollAmount_SmallDecrement),
+            "down" => (true, ScrollAmount.ScrollAmount_SmallIncrement),
+            "pageup" => (true, ScrollAmount.ScrollAmount_LargeDecrement),
+            "pagedown" => (true, ScrollAmount.ScrollAmount_LargeIncrement),
+            "left" => (false, ScrollAmount.ScrollAmount_SmallDecrement),
+            "right" => (false, ScrollAmount.ScrollAmount_SmallIncrement),
+            "pageleft" => (false, ScrollAmount.ScrollAmount_LargeDecrement),
+            "pageright" => (false, ScrollAmount.ScrollAmount_LargeIncrement),
             _ => throw new SemanticProtocolException(
                 "Scroll actions require a value of up, down, left, right, pageup, pagedown, pageleft, or pageright."),
         };
 
-        ScrollPattern scroll = Pattern<ScrollPattern>(element, ScrollPattern.Pattern, "Scroll");
-        if (vertical ? !scroll.Current.VerticallyScrollable : !scroll.Current.HorizontallyScrollable)
+        IUIAutomationScrollPattern scroll =
+            Pattern<IUIAutomationScrollPattern>(element, UIA_PatternIds.UIA_ScrollPatternId, "Scroll", deadline);
+        int scrollable = deadline.Call(() =>
+            vertical ? scroll.CurrentVerticallyScrollable : scroll.CurrentHorizontallyScrollable);
+        if (scrollable == 0)
             throw new SemanticCapabilityException(
                 $"The element is not {(vertical ? "vertically" : "horizontally")} scrollable.");
 
         if (vertical)
-            scroll.Scroll(ScrollAmount.NoAmount, amount);
+            deadline.Call(() => scroll.Scroll(ScrollAmount.ScrollAmount_NoAmount, amount));
         else
-            scroll.Scroll(amount, ScrollAmount.NoAmount);
+            deadline.Call(() => scroll.Scroll(amount, ScrollAmount.ScrollAmount_NoAmount));
     }
 
-    private static void Select(AutomationElement element, string? requestedValue)
+    private static void Select(
+        IUIAutomationElement element,
+        string? requestedValue,
+        IUIAutomation6 client,
+        Deadline deadline)
     {
-        if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? direct))
+        if (PatternOrNull<IUIAutomationSelectionItemPattern>(
+                element, UIA_PatternIds.UIA_SelectionItemPatternId, deadline) is { } direct)
         {
-            ((SelectionItemPattern)direct).Select();
+            deadline.Call(direct.Select);
             return;
         }
 
         if (string.IsNullOrWhiteSpace(requestedValue))
             throw new SemanticCapabilityException("Selecting from a container requires a semantic value.");
 
-        List<(SelectionItemPattern Pattern, SemanticCandidateSummary Summary)> matches = [];
-        Stack<AutomationElement> pending = new(Children(element).Reverse());
+        IUIAutomationTreeWalker walker = deadline.Call(() => client.ControlViewWalker);
+        List<(IUIAutomationSelectionItemPattern Pattern, SemanticCandidateSummary Summary)> matches = [];
+        Stack<IUIAutomationElement> pending = new(Children(walker, element, deadline).Reverse());
         int visited = 0;
         while (pending.Count > 0 &&
                visited < SelectionTraversalLimit &&
                matches.Count < SemanticLimits.AmbiguousCandidateSummaries)
         {
-            AutomationElement candidate = pending.Pop();
+            IUIAutomationElement candidate = pending.Pop();
             visited++;
-            AutomationElement.AutomationElementInformation current = candidate.Current;
-            if ((string.Equals(current.Name?.Trim(), requestedValue.Trim(), StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(current.AutomationId?.Trim(), requestedValue.Trim(), StringComparison.OrdinalIgnoreCase)) &&
-                candidate.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? pattern) &&
-                pattern is SelectionItemPattern selectionItem)
+            string? name = deadline.Call(() => candidate.CurrentName);
+            string? automationId = deadline.Call(() => candidate.CurrentAutomationId);
+            if ((string.Equals(name?.Trim(), requestedValue.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(automationId?.Trim(), requestedValue.Trim(), StringComparison.OrdinalIgnoreCase)) &&
+                PatternOrNull<IUIAutomationSelectionItemPattern>(
+                    candidate, UIA_PatternIds.UIA_SelectionItemPatternId, deadline) is { } selectionItem)
             {
-                matches.Add((selectionItem, CandidateSummary(candidate, current)));
+                matches.Add((selectionItem, CandidateSummary(candidate, name, automationId, deadline)));
             }
 
-            foreach (AutomationElement child in Children(candidate).Reverse()) pending.Push(child);
+            foreach (IUIAutomationElement child in Children(walker, candidate, deadline).Reverse()) pending.Push(child);
         }
 
         bool traversalComplete = pending.Count == 0;
@@ -769,39 +1000,48 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             matches.Select(match => match.Summary).ToList(),
             traversalComplete,
             requestedValue);
-        matches[selected].Pattern.Select();
+        deadline.Call(matches[selected].Pattern.Select);
     }
 
     private static SemanticCandidateSummary CandidateSummary(
-        AutomationElement element,
-        AutomationElement.AutomationElementInformation current)
+        IUIAutomationElement element,
+        string? name,
+        string? automationId,
+        Deadline deadline)
     {
         string? text = null;
-        if (element.TryGetCurrentPattern(TextPattern.Pattern, out object? pattern) && pattern is TextPattern textPattern)
-            text = EmptyToNull(ReadOrNull(() => textPattern.DocumentRange.GetText(4096))?.TrimEnd('\r', '\n'));
+        if (PatternOrNull<IUIAutomationTextPattern>(element, UIA_PatternIds.UIA_TextPatternId, deadline)
+            is { } textPattern)
+        {
+            text = EmptyToNull(ReadOrNull(() => ReadText(textPattern, deadline))?.TrimEnd('\r', '\n'));
+        }
+
         return new SemanticCandidateSummary(
             null,
-            Role(current.ControlType),
-            EmptyToNull(current.Name),
+            Role(deadline.Call(() => element.CurrentControlType)),
+            EmptyToNull(name),
             text,
-            EmptyToNull(current.AutomationId));
+            EmptyToNull(automationId));
     }
 
-    // Errors a single element can raise while it is read or walked (it vanished, its provider failed or
-    // timed out). The snapshot skips that element and reports "elementError" instead of failing whole.
+    // Errors a single element can raise while it is read or walked (it vanished, its provider failed or timed
+    // out). The snapshot skips that element and reports "elementError" instead of failing whole. Timeout and
+    // element-not-available are matched by HRESULT, whatever exception type carries them.
     private static bool IsSkippableElementError(Exception error) =>
-        error is InvalidOperationException or COMException or TimeoutException or ElementNotAvailableException;
+        error is InvalidOperationException or COMException ||
+        UiaErrorTranslator.IsTimeout(error) ||
+        UiaErrorTranslator.IsElementUnavailable(error);
 
-    // Within a window, a UIA timeout (~10s each) is not skipped per element: it propagates so the whole
-    // top-level window is skipped once, keeping it from stacking timeouts past the host's request limit.
-    // (A hung window is caught earlier by Ping; this covers genuine UIA provider timeouts.)
+    // Within a window, a UIA timeout is not skipped per element: it propagates so the whole top-level window is
+    // skipped once, keeping it from stacking timeouts past the host's request limit. (A hung window is caught
+    // earlier by Ping; this covers providers that stall inside a call.)
     private static bool IsSkippableWithinWindow(Exception error) =>
-        IsSkippableElementError(error) && error is not TimeoutException;
+        IsSkippableElementError(error) && !UiaErrorTranslator.IsTimeout(error);
 
-    // Advances a child walk. If the walk itself fails with a skippable error, stops walking this parent
-    // and records it; children already built are kept. omittedNodes is not incremented: no node is
-    // known to exist past the failure, and the count must stay a lower bound.
-    private static bool TryMoveNext(IEnumerator<AutomationElement> children, HashSet<string> truncationReasons)
+    // Advances a child walk. If the walk itself fails with a skippable error, stops walking this parent and
+    // records it; children already built are kept. omittedNodes is not incremented: no node is known to exist
+    // past the failure, and the count must stay a lower bound.
+    private static bool TryMoveNext(IEnumerator<IUIAutomationElement> children, HashSet<string> truncationReasons)
     {
         try
         {
@@ -854,10 +1094,22 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
 
     // UIA's own top-level rule: the window is a control-view child of the desktop. Ownership alone does
     // not decide it (e.g. VCL forms owned by the 0x0 TApplication window are still desktop children).
-    private static bool IsDesktopChild(AutomationElement window, AutomationElement desktop)
+    private static bool IsDesktopChild(
+        IUIAutomation6 client,
+        IUIAutomationElement window,
+        IUIAutomationElement desktop,
+        Deadline deadline)
     {
-        AutomationElement? parent = TreeWalker.ControlViewWalker.GetParent(window);
-        return parent is not null && Automation.Compare(parent, desktop);
+        IUIAutomationElement? parent = deadline.Call(() => client.ControlViewWalker.GetParentElement(window));
+        if (parent is null) return false;
+        try
+        {
+            return deadline.Call(() => client.CompareElements(parent, desktop)) != 0;
+        }
+        finally
+        {
+            ReleaseQuietly(parent);
+        }
     }
 
     // Whether a skipped (unread) window could have satisfied the scope, using Win32 only so it is safe on
@@ -944,34 +1196,78 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         return WindowResponse.Responsive;
     }
 
-    private static bool IsEmpty(System.Windows.Rect rect) => rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0;
+    private static bool IsEmpty(tagRECT rect) => rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0;
 
-    private static IEnumerable<AutomationElement> Children(AutomationElement parent)
+    private static IEnumerable<IUIAutomationElement> Children(
+        IUIAutomationTreeWalker walker,
+        IUIAutomationElement parent,
+        Deadline deadline)
     {
-        TreeWalker walker = TreeWalker.ControlViewWalker;
-        AutomationElement? child = walker.GetFirstChild(parent);
+        IUIAutomationElement? child = deadline.Call(() => walker.GetFirstChildElement(parent));
         while (child is not null)
         {
             yield return child;
-            child = walker.GetNextSibling(child);
+            IUIAutomationElement current = child;
+            child = deadline.Call(() => walker.GetNextSiblingElement(current));
         }
     }
 
-    private static bool WindowMatches(AutomationElement element, SemanticScope scope)
+    private static bool WindowMatches(IUIAutomationElement element, SemanticScope scope, Deadline deadline)
     {
-        AutomationElement.AutomationElementInformation current = element.Current;
-        if (scope.ProcessId is int processId && current.ProcessId != processId) return false;
-        if (scope.WindowHandle is long windowHandle && current.NativeWindowHandle != windowHandle) return false;
+        if (scope.ProcessId is int processId && deadline.Call(() => element.CurrentProcessId) != processId) return false;
+        if (scope.WindowHandle is long windowHandle && (NativeWindowHandle(element, deadline) ?? 0) != windowHandle)
+            return false;
         return string.IsNullOrWhiteSpace(scope.WindowName) ||
-               string.Equals(current.Name, scope.WindowName, StringComparison.OrdinalIgnoreCase);
+               string.Equals(deadline.Call(() => element.CurrentName), scope.WindowName, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string Role(ControlType controlType)
+    // The managed client's ControlType.ProgrammaticName without its "ControlType." prefix, by native control
+    // type id (UIA_*ControlTypeId).
+    private static string Role(int controlTypeId) => controlTypeId switch
     {
-        const string prefix = "ControlType.";
-        string name = controlType.ProgrammaticName;
-        return name.StartsWith(prefix, StringComparison.Ordinal) ? name[prefix.Length..] : name;
-    }
+        50000 => "Button",
+        50001 => "Calendar",
+        50002 => "CheckBox",
+        50003 => "ComboBox",
+        50004 => "Edit",
+        50005 => "Hyperlink",
+        50006 => "Image",
+        50007 => "ListItem",
+        50008 => "List",
+        50009 => "Menu",
+        50010 => "MenuBar",
+        50011 => "MenuItem",
+        50012 => "ProgressBar",
+        50013 => "RadioButton",
+        50014 => "ScrollBar",
+        50015 => "Slider",
+        50016 => "Spinner",
+        50017 => "StatusBar",
+        50018 => "Tab",
+        50019 => "TabItem",
+        50020 => "Text",
+        50021 => "ToolBar",
+        50022 => "ToolTip",
+        50023 => "Tree",
+        50024 => "TreeItem",
+        50025 => "Custom",
+        50026 => "Group",
+        50027 => "Thumb",
+        50028 => "DataGrid",
+        50029 => "DataItem",
+        50030 => "Document",
+        50031 => "SplitButton",
+        50032 => "Window",
+        50033 => "Pane",
+        50034 => "Header",
+        50035 => "HeaderItem",
+        50036 => "Table",
+        50037 => "TitleBar",
+        50038 => "Separator",
+        50039 => "SemanticZoom",
+        50040 => "AppBar",
+        _ => "Custom",
+    };
 
     private static string? EmptyToNull(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value;
@@ -1007,12 +1303,6 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         Capabilities = [.. source.Capabilities],
     };
 
-    internal static SemanticException Translate(Exception error, string message) => error switch
-    {
-        SemanticException semantic => semantic,
-        ElementNotAvailableException => new SemanticElementUnavailableException(message, error),
-        UnauthorizedAccessException => new SemanticAccessException(message, error),
-        TimeoutException => new SemanticOperationTimeoutException(message, error),
-        _ => new SemanticBackendException(message, error),
-    };
+    internal static SemanticException Translate(Exception error, string message) =>
+        UiaErrorTranslator.Translate(error, message);
 }
