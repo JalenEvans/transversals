@@ -1267,6 +1267,22 @@ describe("T13 window_input", () => {
     expect(await connection.toolNames()).toContain("window_input");
   });
 
+  // The details of an input timeout travel the same raw `send` path as every window_input response.
+  it("surfaces the input_target_unresponsive details of a window_input TIMEOUT", async () => {
+    const details = { reason: "input_target_unresponsive", charactersQueued: 3 };
+    const agent = windowToolsAgent({
+      window_input: () => {
+        throw new AgentFailure("TIMEOUT", "the target stopped responding while typing", details);
+      },
+    });
+    const { call } = await connect(BASE_ENV, { runCommand: fakePrlctl(), spawnProcess: agent.spawnProcess });
+
+    const result = await call("window_input", { vmId: VM_ID, handle: 1001, action: "type", text: "hello" });
+
+    expect(result.isError).toBe(true);
+    expect(errorOf(result)).toMatchObject({ code: "TIMEOUT", commandIndex: 0, details });
+  });
+
   it.each([
     ["settext", { action: "settext", text: "hello" }],
     ["settext with empty text (clears)", { action: "settext", text: "" }],

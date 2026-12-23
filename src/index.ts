@@ -841,9 +841,10 @@ const WINDOW_INPUT_DESCRIPTION =
   "settext likewise reports delivery only (except after a send timeout, below): a control may reject or truncate text over its own length limit. " +
   "If the settext send times out, the text is read back and an exact match counts as success. " +
   "settext to a target that does not respond, or type that runs past its 25 s limit, returns TIMEOUT. " +
+  'type to a target that stops responding returns TIMEOUT with details {reason:"input_target_unresponsive", charactersQueued} (characters already posted, which may still be processed): check the control before retrying. ' +
   "A window of a process running elevated (above the agent's integrity level) is refused with ELEVATED_TARGET before anything is sent (do not retry). " +
   "type inserts at the control's caret/selection: after settext a standard edit's caret is at the start and some controls (e.g. Delphi comboboxes) keep the text selected, " +
-  "so typed text may prepend or replace. To set a whole value, use settext with the full text; it is also the right choice for bulk text, since type posts one message per character and slows down on busy targets. " +
+  "so typed text may prepend or replace. To set a whole value, use settext with the full text; it is also the right choice for bulk text, since type posts one message per character and keeps pace with the target, so long text into a slow control can hit the 25 s limit. " +
   "Windows that are not Unicode (ANSI) may show '?' for characters outside their code page. " +
   'keys does not apply modifiers: ctrl/shift chords deliver the plain key (ctrl+a types "a", shift+a types "a"), and alt chords may trigger menu access keys instead. Do not use keys for shortcuts; use ui_interact invoke on the menu item or button. ' +
   "Use keys for navigation keys (enter, tab, arrows, end). " +

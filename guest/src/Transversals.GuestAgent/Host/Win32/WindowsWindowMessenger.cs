@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Transversals.GuestAgent.Semantics;
 using static Transversals.GuestAgent.Host.Win32.NativeMethods;
 
 namespace Transversals.GuestAgent.Host.Win32;
@@ -101,46 +102,114 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
         IntPtr hwnd = new(handle);
         IntPtr root = GetAncestor(hwnd, GA_ROOT);
         if (root == IntPtr.Zero) root = hwnd;
-        // Time of the last successful post; a full queue is only fatal once it has stalled for QueueStallLimit.
         long started = Stopwatch.GetTimestamp();
-        long lastProgress = started;
+        TypeTextCore(
+            handle,
+            text,
+            character => TryPost(hwnd, WM_CHAR, character, 1),
+            // A closed window counts as responsive: the next post fails and reports it as before.
+            () => IsResponsiveForTyping(
+                TypeTextDeadline - Stopwatch.GetElapsedTime(started),
+                timeoutMs => WindowPing.Send(root, timeoutMs) == WindowPing.Response.Hung,
+                () => IsHungAppWindow(root)),
+            () => Stopwatch.GetElapsedTime(started),
+            Thread.Sleep,
+            TypeTextDeadline);
+    }
+
+    /// <summary>
+    /// How long a typing target may take to answer a WM_NULL before it counts as not responding: Windows' own hung
+    /// definition, so a window that is briefly busy (e.g. a 1.5 s UI-thread stall) is waited for. A window Windows
+    /// already flags as hung still fails at once (SMTO_ABORTIFHUNG). The snapshot prefilter keeps its 500 ms ping.
+    /// </summary>
+    private static readonly TimeSpan TypingPingTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Whether a typing target counts as responsive. The WM_NULL ping (<paramref name="pingFailed"/>, called at
+    /// most once, true = hung) is capped at the time left before TypeText's overall deadline, so it can never push
+    /// typing past it. Only a failure with the full <see cref="TypingPingTimeout"/> is conclusive; a shortened ping
+    /// that fails counts as unresponsive only if Windows flags the window hung (<paramref name="isFlaggedHung"/>),
+    /// otherwise as responsive, so the core's deadline check reports "too slow" (TypeTextTooSlow, no details). With
+    /// no time left nothing is pinged and the target counts as responsive, for the same reason. Pure; internal for tests.
+    /// </summary>
+    internal static bool IsResponsiveForTyping(TimeSpan remaining, Func<uint, bool> pingFailed, Func<bool> isFlaggedHung)
+    {
+        if (remaining <= TimeSpan.Zero) return true;
+        TimeSpan timeout = remaining < TypingPingTimeout ? remaining : TypingPingTimeout;
+        uint timeoutMs = (uint)Math.Max(1, Math.Ceiling(timeout.TotalMilliseconds));
+        if (!pingFailed(timeoutMs)) return true;
+        return timeoutMs < (uint)TypingPingTimeout.TotalMilliseconds && !isFlaggedHung();
+    }
+
+    /// <summary>
+    /// Posts <paramref name="text"/> one WM_CHAR at a time ("\r\n", "\n" and a lone "\r" as one Enter; everything
+    /// else, surrogate halves included, as-is). Before each character it checks the target is responsive, so a
+    /// window that stops answering is noticed within one character: TIMEOUT with details
+    /// { reason = "input_target_unresponsive", charactersQueued } (characters posted so far). A full queue waits
+    /// for the target to drain (re-checking responsiveness): a responsive window whose queue stays full for
+    /// <see cref="QueueStallLimit"/> fails as stalled; the overall <paramref name="deadline"/> fails with a plain
+    /// TimeoutException (no details); any other post failure is a Win32Exception with its native code.
+    /// Pure (no Win32): tryPost returns 0 or a Win32 error, elapsed is a monotonic clock, sleep waits.
+    /// Internal for tests.
+    /// </summary>
+    internal static void TypeTextCore(
+        long handle,
+        string text,
+        Func<char, int> tryPost,
+        Func<bool> isResponsive,
+        Func<TimeSpan> elapsed,
+        Action<TimeSpan> sleep,
+        TimeSpan deadline)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        TimeSpan started = elapsed();
+        // Time of the last successful post; a full queue is only fatal once it has stalled for QueueStallLimit.
+        TimeSpan lastProgress = started;
         TimeSpan backoff = QueueBackoffStart;
+        int queued = 0;
         for (int index = 0; index < text.Length; index++)
         {
-            if (Stopwatch.GetElapsedTime(started) >= TypeTextDeadline) throw TypeTextTooSlow(handle, index, text);
+            if (elapsed() - started >= deadline) throw TypeTextTooSlow(handle, index, text, deadline);
             char character = text[index];
             if (character == '\r' && index + 1 < text.Length && text[index + 1] == '\n') continue;
-            // '\n' and a lone '\r' are Enter; '\t' and every other UTF-16 code unit (surrogate halves included) go as-is.
             char posted = character == '\n' ? '\r' : character;
+            if (!isResponsive()) throw InputTargetUnresponsive(handle, queued);
 
             while (true)
             {
-                int error = TryPost(hwnd, WM_CHAR, posted, 1);
+                int error = tryPost(posted);
                 if (error == 0)
                 {
-                    lastProgress = Stopwatch.GetTimestamp();
+                    queued++;
+                    lastProgress = elapsed();
                     backoff = QueueBackoffStart;
                     break;
                 }
                 if (error != ERROR_NOT_ENOUGH_QUOTA) throw PostFailure(error, WM_CHAR, handle);
 
-                // The target's queue is full (a slow consumer): wait for it to drain and retry the same character.
-                if (IsHungAppWindow(root))
-                    throw QueueStalled(handle, index, text, "the window is not responding");
-                if (Stopwatch.GetElapsedTime(lastProgress) >= QueueStallLimit)
+                // The target's queue is full: a dead window will not drain it, a slow one will.
+                if (!isResponsive()) throw InputTargetUnresponsive(handle, queued);
+                if (elapsed() - lastProgress >= QueueStallLimit)
                     throw QueueStalled(
                         handle, index, text, $"its message queue stayed full for {QueueStallLimit.TotalSeconds:0} s");
-                TimeSpan remaining = TypeTextDeadline - Stopwatch.GetElapsedTime(started);
-                if (remaining <= TimeSpan.Zero) throw TypeTextTooSlow(handle, index, text);
-                Thread.Sleep(backoff < remaining ? backoff : remaining);
+                TimeSpan remaining = deadline - (elapsed() - started);
+                if (remaining <= TimeSpan.Zero) throw TypeTextTooSlow(handle, index, text, deadline);
+                sleep(backoff < remaining ? backoff : remaining);
                 backoff = TimeSpan.FromTicks(Math.Min(backoff.Ticks * 2, QueueBackoffCap.Ticks));
             }
         }
     }
 
-    private static TimeoutException TypeTextTooSlow(long handle, int index, string text) =>
+    private static SemanticOperationTimeoutException InputTargetUnresponsive(long handle, int queued) =>
         new(
-            $"Window {handle} is processing input too slowly: typing stopped after {TypeTextDeadline.TotalSeconds:0} s " +
+            $"Window {handle} stopped responding while typing; {queued} character(s) had been posted. " +
+            "Check the target before retrying, since posted characters may still be processed.",
+            new { reason = "input_target_unresponsive", charactersQueued = queued },
+            innerException: null);
+
+    private static TimeoutException TypeTextTooSlow(long handle, int index, string text, TimeSpan deadline) =>
+        new(
+            $"Window {handle} is processing input too slowly: typing stopped after {deadline.TotalSeconds:0} s " +
             $"at input index {index} of {text.Length} {PostedSuffix(index, text)}");
 
     private static InvalidOperationException QueueStalled(long handle, int index, string text, string reason) =>

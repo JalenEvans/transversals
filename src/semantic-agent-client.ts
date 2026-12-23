@@ -113,8 +113,17 @@ export type SemanticWaitTargetUnresponsiveDetails = {
   lastObserved?: string;
 };
 
+/** TIMEOUT from window_input type: the target stopped responding; charactersQueued were posted before that. */
+export type SemanticInputTargetUnresponsiveDetails = {
+  reason: "input_target_unresponsive";
+  charactersQueued: number;
+};
+
 /** Structured error details; each code accepts only its own shapes (see parseGuestErrorDetails). */
-export type SemanticErrorDetails = SemanticAmbiguousDetails | SemanticWaitTargetUnresponsiveDetails;
+export type SemanticErrorDetails =
+  | SemanticAmbiguousDetails
+  | SemanticWaitTargetUnresponsiveDetails
+  | SemanticInputTargetUnresponsiveDetails;
 
 export type SemanticScrollDirection =
   | "up"
@@ -669,6 +678,10 @@ function parseTimeoutDetails(value: Record<string, unknown>): SemanticErrorDetai
         reason: "wait_target_unresponsive",
         ...(value.lastObserved === undefined ? {} : { lastObserved: value.lastObserved }),
       };
+    case "input_target_unresponsive":
+      if (!hasOnlyKeys(value, ["reason", "charactersQueued"])) return undefined;
+      if (!Number.isSafeInteger(value.charactersQueued) || (value.charactersQueued as number) < 0) return undefined;
+      return { reason: "input_target_unresponsive", charactersQueued: value.charactersQueued as number };
     default:
       return undefined;
   }

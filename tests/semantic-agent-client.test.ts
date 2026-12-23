@@ -132,6 +132,8 @@ describe("SemanticAgentClient lifecycle", () => {
   it.each([
     { reason: "wait_target_unresponsive", lastObserved: "Connecting" },
     { reason: "wait_target_unresponsive" },
+    { reason: "input_target_unresponsive", charactersQueued: 12 },
+    { reason: "input_target_unresponsive", charactersQueued: 0 },
   ])("passes TIMEOUT details %j through intact without invalidating the child", async (details) => {
     const relay = fakeRelay(`error-details:TIMEOUT:${JSON.stringify(details)}`);
     const client = new SemanticAgentClient("test-vm", "guest-agent", relay.spawnProcess);
@@ -151,7 +153,15 @@ describe("SemanticAgentClient lifecycle", () => {
   it.each([
     ["an unknown reason", "TIMEOUT", { reason: "something_else" }],
     ["the superseded reason without the wait prefix", "TIMEOUT", { reason: "target_unresponsive" }],
-    ["the input reason, which belongs to a later chunk", "TIMEOUT", { reason: "input_target_unresponsive" }],
+    ["an input reason without charactersQueued", "TIMEOUT", { reason: "input_target_unresponsive" }],
+    ["a negative charactersQueued", "TIMEOUT", { reason: "input_target_unresponsive", charactersQueued: -1 }],
+    ["a fractional charactersQueued", "TIMEOUT", { reason: "input_target_unresponsive", charactersQueued: 1.5 }],
+    ["a string charactersQueued", "TIMEOUT", { reason: "input_target_unresponsive", charactersQueued: "3" }],
+    ["an unsafe-integer charactersQueued", "TIMEOUT", { reason: "input_target_unresponsive", charactersQueued: 2 ** 60 }],
+    ["an input reason with an extra key", "TIMEOUT", { reason: "input_target_unresponsive", charactersQueued: 1, extra: 1 }],
+    ["an input reason carrying lastObserved", "TIMEOUT", { reason: "input_target_unresponsive", charactersQueued: 1, lastObserved: "x" }],
+    ["a wait reason carrying charactersQueued", "TIMEOUT", { reason: "wait_target_unresponsive", charactersQueued: 1 }],
+    ["input details on another code", "NOT_FOUND", { reason: "input_target_unresponsive", charactersQueued: 1 }],
     ["a missing reason", "TIMEOUT", { lastObserved: "Connecting" }],
     ["an extra key", "TIMEOUT", { reason: "wait_target_unresponsive", extra: 1 }],
     ["a non-string lastObserved", "TIMEOUT", { reason: "wait_target_unresponsive", lastObserved: 5 }],

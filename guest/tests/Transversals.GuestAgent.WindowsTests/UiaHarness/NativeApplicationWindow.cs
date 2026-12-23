@@ -67,6 +67,20 @@ internal static class NativeApplicationWindow
         return handle;
     }
 
+    /// <summary>A visible single-line native EDIT control as a child window of <paramref name="parent"/>.</summary>
+    public static IntPtr CreateChildEdit(IntPtr parent)
+    {
+        const uint WS_CHILD = 0x40000000;
+        const uint WS_BORDER = 0x00800000;
+        const uint ES_AUTOHSCROLL = 0x0080;
+        IntPtr handle = CreateWindowExW(
+            0, "EDIT", string.Empty, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 20, 20, 240, 24,
+            parent, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
+        if (handle == IntPtr.Zero)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateWindowEx failed for the child edit.");
+        return handle;
+    }
+
     private static IntPtr CreateWindow(
         string className, string title, uint style, int x, int y, int width, int height, IntPtr? windowProc = null)
     {

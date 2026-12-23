@@ -180,6 +180,30 @@ internal sealed class StaWpfWindowHost : IDisposable
     public long ShowNativeButton(long parentHandle, string text) =>
         _dispatcher.Invoke(() => NativeApplicationWindow.CreateChildButton(new IntPtr(parentHandle), text)).ToInt64();
 
+    /// <summary>Creates a visible native EDIT child of a native window from <see cref="ShowNativeWindow"/>.</summary>
+    public long ShowNativeEdit(long parentHandle) =>
+        _dispatcher.Invoke(() => NativeApplicationWindow.CreateChildEdit(new IntPtr(parentHandle))).ToInt64();
+
+    /// <summary>
+    /// Makes this window's UI thread busy (not pumping messages) for <paramref name="duration"/>, then lets it
+    /// recover, like an application that is briefly slow. Returns once the thread is busy.
+    /// </summary>
+    public void BlockFor(TimeSpan duration)
+    {
+        using ManualResetEventSlim started = new();
+        _dispatcher.BeginInvoke(
+            DispatcherPriority.Send,
+            () =>
+            {
+                started.Set();
+                Stopwatch clock = Stopwatch.StartNew();
+                while (!Volatile.Read(ref _released) && clock.Elapsed < duration)
+                    Thread.SpinWait(10_000);
+            });
+        if (!started.Wait(TimeSpan.FromSeconds(10)))
+            throw new TimeoutException("The harness window's UI thread never started blocking.");
+    }
+
     /// <summary>Destroys a native window on its creating (STA) thread, as an app disposing a control does.</summary>
     public void DestroyNativeWindow(long handle) =>
         _dispatcher.Invoke(() => NativeApplicationWindow.Destroy(new IntPtr(handle)));

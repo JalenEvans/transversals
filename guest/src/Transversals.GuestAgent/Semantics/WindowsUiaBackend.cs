@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Interop.UIAutomationClient;
+using Transversals.GuestAgent.Host.Win32;
 using static Transversals.GuestAgent.Host.Win32.NativeMethods;
 
 namespace Transversals.GuestAgent.Semantics;
@@ -237,9 +238,11 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
 
                 // A hung window makes every UIA call on it wait out the native timeouts. Detect it up front with a
                 // cheap ping and skip it without touching UIA.
-                WindowResponse response = hungThreads.Contains(threadId) ? WindowResponse.Hung : Ping(hwnd);
-                if (response == WindowResponse.Closed) continue;
-                if (response == WindowResponse.Hung)
+                // Any other ping failure (e.g. UIPI) counts as responsive: UIA tries, under the window-level catch.
+                WindowPing.Response response =
+                    hungThreads.Contains(threadId) ? WindowPing.Response.Hung : WindowPing.Send(hwnd);
+                if (response == WindowPing.Response.Closed) continue;
+                if (response == WindowPing.Response.Hung)
                 {
                     if (threadId != 0) hungThreads.Add(threadId);
                     if (RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes)) unreadableCandidates++;
@@ -1225,29 +1228,6 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             // The process exited or cannot be inspected: not provably DWM.
             return false;
         }
-    }
-
-    private enum WindowResponse { Responsive, Hung, Closed }
-
-    // WM_NULL fails fast on a hung window: within 500 ms, or at once if Windows already flags it hung.
-    private const uint PingTimeoutMs = 500;
-
-    private static WindowResponse Ping(IntPtr hwnd)
-    {
-        if (SendMessageTimeout(
-                hwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG | SMTO_BLOCK, PingTimeoutMs, out _) !=
-            IntPtr.Zero)
-        {
-            return WindowResponse.Responsive;
-        }
-
-        int error = Marshal.GetLastWin32Error();
-        // On a window already flagged hung, SMTO_ABORTIFHUNG can fail with last error 0.
-        if (error == ERROR_TIMEOUT || IsHungAppWindow(hwnd)) return WindowResponse.Hung;
-        if (!IsWindow(hwnd)) return WindowResponse.Closed;
-        // Any other failure (e.g. UIPI access denied on an elevated window) is not a hang; let UIA try,
-        // under the window-level error catch.
-        return WindowResponse.Responsive;
     }
 
     private static bool IsEmpty(tagRECT rect) => rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0;
