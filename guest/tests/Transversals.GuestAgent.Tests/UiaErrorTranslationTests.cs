@@ -1,7 +1,5 @@
-using System.Reflection;
 using System.Runtime.InteropServices;
 using Transversals.GuestAgent.Semantics;
-using Xunit.Sdk;
 
 namespace Transversals.GuestAgent.Tests;
 
@@ -81,17 +79,6 @@ public sealed class UiaErrorTranslationTests
         Assert.Same(gone, thrown);
     }
 
-    private static Exception Translate(Exception error, string message)
-    {
-        Type translator = typeof(WindowsUiaBackend).Assembly.GetType("Transversals.GuestAgent.Semantics.UiaErrorTranslator")
-            ?? throw new XunitException("Missing seam: Transversals.GuestAgent.Semantics.UiaErrorTranslator.");
-        MethodInfo method = translator.GetMethod(
-                "Translate",
-                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
-                binder: null,
-                types: [typeof(Exception), typeof(string)],
-                modifiers: null)
-            ?? throw new XunitException("Missing seam: UiaErrorTranslator.Translate(Exception error, string message).");
-        return (Exception)method.Invoke(null, [error, message])!;
-    }
+    private static Exception Translate(Exception error, string message) =>
+        UiaErrorTranslator.Translate(error, message);
 }

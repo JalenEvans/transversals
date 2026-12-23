@@ -1,5 +1,4 @@
-using System.Reflection;
-using Xunit.Sdk;
+using Transversals.GuestAgent.Semantics;
 
 namespace Transversals.GuestAgent.Tests;
 
@@ -97,53 +96,30 @@ public sealed class UiaElementRegistryTests
 
     private sealed class Registry
     {
-        private static readonly Type RegistryType =
-            typeof(Transversals.GuestAgent.Semantics.WindowsUiaBackend).Assembly
-                .GetType("Transversals.GuestAgent.Semantics.UiaElementRegistry")
-            ?? throw new XunitException(
-                "Missing seam: Transversals.GuestAgent.Semantics.UiaElementRegistry(Action<object> release).");
-
-        private const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-        private readonly object _instance;
+        private readonly UiaElementRegistry _instance;
 
         public Registry(Func<object, bool>? failFor = null)
         {
-            Action<object> release = item =>
+            _instance = new UiaElementRegistry(item =>
             {
                 Released.Add(item);
                 if (failFor?.Invoke(item) == true) throw new InvalidOperationException("release failed");
-            };
-            _instance = Activator.CreateInstance(RegistryType, Any, null, [release], null)!;
+            });
         }
 
         public List<object> Released { get; } = [];
 
-        public int Count => (int)RegistryType.GetProperty("Count", Any)!.GetValue(_instance)!;
+        public int Count => _instance.Count;
 
-        // Replace(IReadOnlyDictionary<string, object> next)
         public void Replace(params (string Id, object Element)[] next)
         {
             Dictionary<string, object> map = new(StringComparer.Ordinal);
             foreach ((string id, object element) in next) map[id] = element;
-            Invoke("Replace", map);
+            _instance.Replace(map);
         }
 
-        // object? Get(string id)
-        public object? Get(string id) => Invoke("Get", id);
+        public object? Get(string id) => _instance.Get(id);
 
-        public void Dispose() => Invoke("Dispose");
-
-        private object? Invoke(string name, params object[] args)
-        {
-            MethodInfo method = RegistryType.GetMethods(Any).FirstOrDefault(candidate =>
-                    candidate.Name == name && candidate.GetParameters().Length == args.Length)
-                ?? throw new XunitException($"Missing seam: UiaElementRegistry.{name}.");
-            try { return method.Invoke(_instance, args); }
-            catch (TargetInvocationException error) when (error.InnerException is not null)
-            {
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error.InnerException).Throw();
-                throw;
-            }
-        }
+        public void Dispose() => _instance.Dispose();
     }
 }
