@@ -538,7 +538,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             // child whatever its UIA parent.
             if (scope.WindowHandle is null && !IsDesktopChild(client, window, desktop, deadline))
                 return (WindowBuildResult.NotMatched, null);
-            if (!WindowMatches(window, scope, deadline)) return (WindowBuildResult.NotMatched, null);
+            if (!WindowMatches(hwnd, window, scope, deadline)) return (WindowBuildResult.NotMatched, null);
             build.ScopeMatched = true;
             if (build.Remaining <= 0) return (WindowBuildResult.NoNodeBudget, null);
             IUIAutomationTreeWalker walker = deadline.Call(() => client.ControlViewWalker);
@@ -1115,8 +1115,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     // Whether a skipped (unread) window could have satisfied the scope, using Win32 only so it is safe on
     // a hung window. ProcessId is already prefiltered, and a scoped handle is the window itself.
     private static bool CouldMatchScope(IntPtr hwnd, SemanticScope scope) =>
-        string.IsNullOrWhiteSpace(scope.WindowName) ||
-        string.Equals(ReadTitleWithoutMessages(hwnd), scope.WindowName, StringComparison.OrdinalIgnoreCase);
+        WindowNameMatches(uiaName: null, ReadTitleWithoutMessages(hwnd), scope.WindowName);
 
     // Records a skipped unreadable top-level window (Ghost, hung, or failed). It counts as elementError only
     // if it could have matched the scope (knownMatch: UIA already confirmed it did); one that could not is
@@ -1212,14 +1211,22 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
     }
 
-    private static bool WindowMatches(IUIAutomationElement element, SemanticScope scope, Deadline deadline)
+    private static bool WindowMatches(IntPtr hwnd, IUIAutomationElement element, SemanticScope scope, Deadline deadline)
     {
         if (scope.ProcessId is int processId && deadline.Call(() => element.CurrentProcessId) != processId) return false;
         if (scope.WindowHandle is long windowHandle && (NativeWindowHandle(element, deadline) ?? 0) != windowHandle)
             return false;
         return string.IsNullOrWhiteSpace(scope.WindowName) ||
-               string.Equals(deadline.Call(() => element.CurrentName), scope.WindowName, StringComparison.OrdinalIgnoreCase);
+               WindowNameMatches(deadline.Call(() => element.CurrentName), ReadTitleWithoutMessages(hwnd), scope.WindowName);
     }
+
+    // A window-name scope matches a top-level window by either of its names: its UIA Name or its Win32 title (apps
+    // can differ, e.g. VCL, and a caller may know only one). Ordinal, ignoring case, no trimming; a blank request
+    // imposes no filter. Internal for tests; must not reference UIA types.
+    internal static bool WindowNameMatches(string? uiaName, string? win32Title, string? requested) =>
+        string.IsNullOrWhiteSpace(requested) ||
+        string.Equals(uiaName, requested, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(win32Title, requested, StringComparison.OrdinalIgnoreCase);
 
     // The managed client's ControlType.ProgrammaticName without its "ControlType." prefix, by native control
     // type id (UIA_*ControlTypeId).

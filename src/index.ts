@@ -679,7 +679,7 @@ const SEMANTIC_COMMANDS_DESCRIPTION = [
     "After a TIMEOUT from interact the outcome is unknown (the action may still take effect): check with find or assert before retrying. " +
     "A scoped snapshot/find whose only matching windows could not be read fails with TIMEOUT, not NOT_FOUND.",
   "locator: at least one of automationId, role, name, text, value, ancestor, descendant, sibling (nested locators); optional fuzzy, index.",
-  "scope (all optional; window filters combine): processId, windowHandle (top-level HWND from list_windows; use it to target one of several windows of the same app), windowName, windowLocator, maxDepth default 12 (0-64), maxNodes default 1000 (1-10000).",
+  "scope (all optional; window filters combine): processId, windowHandle (top-level HWND from list_windows; use it to target one of several windows of the same app), windowName (a top-level window's title as list_windows shows it, or its UI Automation name; case-insensitive), windowLocator, maxDepth default 12 (0-64), maxNodes default 1000 (1-10000).",
   'assertion: {"property", plus at least one of "equals", "notEquals", "contains" (strings) or "exists" (boolean: value is non-empty)}.',
   "property: Role, Name, AutomationId, ClassName, ProcessId, WindowHandle, IsEnabled, IsOffscreen, HasKeyboardFocus, Value, Text, Capabilities (comma-joined, e.g. Invoke, Value, Toggle, Select, Expand, Focus, Scroll, ScrollIntoView, Window). Names and comparisons ignore case; booleans compare as True/False.",
   'Example: [{"type":"find","locator":{"role":"Button","name":"Stop"}},{"type":"interact","ref":"$last","action":{"type":"invoke"}}]',
