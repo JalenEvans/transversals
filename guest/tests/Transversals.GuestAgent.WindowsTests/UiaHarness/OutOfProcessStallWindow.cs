@@ -19,6 +19,7 @@ internal sealed class OutOfProcessStallWindow : IDisposable
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
 
     private readonly Process _process;
+    private readonly System.Text.StringBuilder _stderr = new();
     private readonly string _flagFile = Path.Combine(Path.GetTempPath(), $"transversals-stall-{Guid.NewGuid():N}.flag");
 
     private OutOfProcessStallWindow(int windowCount, bool armed, TimeSpan? valueAckDelay, bool upperCaseValue, TimeSpan? callDelay)
@@ -33,6 +34,7 @@ internal sealed class OutOfProcessStallWindow : IDisposable
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
+            RedirectStandardError = true,
         };
         start.ArgumentList.Add(_flagFile);
         if (valueAckDelay is TimeSpan delay)
@@ -42,6 +44,13 @@ internal sealed class OutOfProcessStallWindow : IDisposable
         for (int index = 0; index < windowCount; index++)
             start.ArgumentList.Add($"Transversals stall host {Guid.NewGuid():N}");
         _process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the StallHost helper.");
+        // Kept (and drained, so a chatty helper cannot block on a full pipe) to explain an early exit.
+        _process.ErrorDataReceived += (_, args) =>
+        {
+            if (args.Data is null) return;
+            lock (_stderr) _stderr.AppendLine(args.Data);
+        };
+        _process.BeginErrorReadLine();
 
         try
         {
@@ -55,7 +64,7 @@ internal sealed class OutOfProcessStallWindow : IDisposable
                     throw new TimeoutException($"The StallHost helper showed {handles.Count} of {windowCount} windows in time.");
                 // GetResult rethrows a read failure as itself, not wrapped in an AggregateException.
                 string? text = line.GetAwaiter().GetResult();
-                if (text is null) throw new InvalidOperationException("The StallHost helper exited before showing its windows.");
+                if (text is null) throw new InvalidOperationException(DescribeEarlyExit(handles.Count, windowCount));
                 if (text.StartsWith("HWND=", StringComparison.Ordinal))
                     handles.Add(long.Parse(text["HWND=".Length..], System.Globalization.CultureInfo.InvariantCulture));
             }
@@ -67,6 +76,16 @@ internal sealed class OutOfProcessStallWindow : IDisposable
             Dispose();
             throw;
         }
+    }
+
+    // The helper closed its output before every window was shown: say how it ended and what it wrote to stderr.
+    private string DescribeEarlyExit(int shown, int expected)
+    {
+        string exit = _process.WaitForExit(2000) ? $"exit code {_process.ExitCode}" : "still running after closing its output";
+        string errors;
+        lock (_stderr) errors = _stderr.ToString().Trim();
+        return $"The StallHost helper exited before showing its windows ({shown} of {expected} shown; {exit}; " +
+               $"stderr: {(errors.Length == 0 ? "<empty>" : errors)}).";
     }
 
     public int ProcessId => _process.Id;

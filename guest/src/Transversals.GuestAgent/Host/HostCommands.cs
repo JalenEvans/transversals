@@ -84,7 +84,8 @@ internal static class HostCommands
         // the command's own timeout is its normal timedOut result.
         (TimeSpan limit, bool requestBound) =
             RequestDeadline.Cap(SemanticRequestScope.Current, TimeSpan.FromMilliseconds(timeoutMs));
-        if (limit <= TimeSpan.Zero) throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage);
+        if (limit <= TimeSpan.Zero)
+            throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage) { NotStarted = true };
         ProcessRunResult run = await runner
             .RunPowerShellAsync(new ProcessRunRequest(script, limit, MaxOutputBytes), cancellationToken)
             .ConfigureAwait(false);

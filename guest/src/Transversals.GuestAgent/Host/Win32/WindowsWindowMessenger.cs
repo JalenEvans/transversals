@@ -73,7 +73,7 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
             RequestDeadline.Cap(deadline, TimeSpan.FromMilliseconds(SendTimeoutMs));
         if (sendLimit <= TimeSpan.Zero)
             throw new SemanticRequestDeadlineException(
-                SemanticRequestDeadlineException.DefaultMessage + " The text was not sent.");
+                SemanticRequestDeadlineException.DefaultMessage + " The text was not sent.") { NotStarted = true };
         try
         {
             send(sendLimit);
@@ -131,6 +131,9 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
         if (root == IntPtr.Zero) root = hwnd;
         // Capped at what the request has left; running out of that shortened time is the request's TIMEOUT.
         (TimeSpan deadline, bool requestBound) = RequestDeadline.Cap(SemanticRequestScope.Current, TypeTextDeadline);
+        if (deadline <= TimeSpan.Zero && requestBound)
+            throw new SemanticRequestDeadlineException(
+                SemanticRequestDeadlineException.DefaultMessage + " Nothing was typed.") { NotStarted = true };
         long started = Stopwatch.GetTimestamp();
         try
         {

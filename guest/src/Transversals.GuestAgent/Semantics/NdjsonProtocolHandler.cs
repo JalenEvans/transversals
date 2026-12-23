@@ -48,6 +48,9 @@ public sealed class NdjsonProtocolHandler
     // ends 6 s earlier so one native call overshooting its budget still lands inside the host's limit.
     private static readonly TimeSpan HostBaseTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan HostMaxTimeout = TimeSpan.FromSeconds(300);
+    // Must stay >= the worst case of the longest read-client call that can start just before the deadline,
+    // WindowsUiaBackend.NativeWorstCase(TransactionTimeout), plus slack: today 6 s vs 1.3 x 4 s = 5.2 s. Changing
+    // TransactionTimeout means revisiting this. (Write-client calls start only if their worst case fits.)
     private static readonly TimeSpan RequestMargin = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(10);
 
@@ -115,7 +118,7 @@ public sealed class NdjsonProtocolHandler
             {
                 commandIndex++;
                 if (requestDeadline.Remaining <= TimeSpan.Zero)
-                    throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage);
+                    throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage) { NotStarted = true };
                 object? result;
                 commandStarted = true;
                 using (SemanticRequestScope.Begin(requestDeadline))
@@ -143,11 +146,13 @@ public sealed class NdjsonProtocolHandler
                 TimeoutException => SemanticErrorCodes.Timeout,
                 _ => SemanticErrorCodes.BackendFailure,
             };
+            // A command refused before it started anything counts as not started, like one never begun.
+            bool inProgress = commandStarted && error is SemanticRequestDeadlineException { NotStarted: false };
             object? details = error is SemanticRequestDeadlineException
                 ? new RequestDeadlineDetails(
                     Completed: commandIndex,
-                    InProgress: commandStarted ? commandIndex : null,
-                    NotStarted: commandCount - commandIndex - (commandStarted ? 1 : 0))
+                    InProgress: inProgress ? commandIndex : null,
+                    NotStarted: commandCount - commandIndex - (inProgress ? 1 : 0))
                 : (error as SemanticException)?.Details;
             return JsonSerializer.Serialize(new
             {

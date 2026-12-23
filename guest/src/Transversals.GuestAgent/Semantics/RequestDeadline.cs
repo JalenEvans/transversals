@@ -69,6 +69,12 @@ public sealed class SemanticRequestDeadlineException : SemanticException
     public SemanticRequestDeadlineException(string message, Exception? innerException = null)
         : base(SemanticErrorCodes.Timeout, message, innerException) { }
 
+    /// <summary>
+    /// The command was refused before the command had any effect (no time for it), so it is reported as not
+    /// started (inProgress null) rather than cut short.
+    /// </summary>
+    public bool NotStarted { get; init; }
+
     internal const string DefaultMessage =
         "The request ran out of time: the host's limit for this request was about to pass.";
 }

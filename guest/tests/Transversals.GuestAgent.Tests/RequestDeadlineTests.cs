@@ -159,6 +159,54 @@ public sealed class RequestDeadlineTests
         AssertDeadlineDetails(error, completed: 0, inProgress: 0, notStarted: 1);
     }
 
+    // A command the request deadline refused to start (a value write that did not have time for its worst case) was
+    // never started: it is not "in progress", the way a command cut short half way is.
+    // SemanticRequestDeadlineException.NotStarted says which.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task T75_a_command_refused_before_it_started_is_not_reported_as_in_progress(int failOn)
+    {
+        Scenario scenario = new()
+        {
+            SnapshotFailure = DeadlineException(notStarted: true),
+            SnapshotFailureOn = failOn,
+        };
+
+        using JsonDocument response = await scenario.RunAsync(
+            """{ "type":"snapshot" }, { "type":"snapshot" }, { "type":"snapshot" }""");
+
+        JsonElement error = Error(response);
+        Assert.Equal("TIMEOUT", error.GetProperty("code").GetString());
+        Assert.Equal(failOn - 1, error.GetProperty("commandIndex").GetInt32());
+        AssertDeadlineDetails(error, completed: failOn - 1, inProgress: null, notStarted: 3 - (failOn - 1));
+    }
+
+    // Guard: the same exception without the flag is a command that was cut short, as before.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task T75_a_command_cut_short_by_the_request_deadline_is_reported_as_in_progress(int failOn)
+    {
+        Scenario scenario = new()
+        {
+            SnapshotFailure = DeadlineException(notStarted: false),
+            SnapshotFailureOn = failOn,
+        };
+
+        using JsonDocument response = await scenario.RunAsync(
+            """{ "type":"snapshot" }, { "type":"snapshot" }, { "type":"snapshot" }""");
+
+        JsonElement error = Error(response);
+        Assert.Equal(failOn - 1, error.GetProperty("commandIndex").GetInt32());
+        AssertDeadlineDetails(error, completed: failOn - 1, inProgress: failOn - 1, notStarted: 3 - failOn);
+    }
+
+    private static Exception DeadlineException(bool notStarted) =>
+        new SemanticRequestDeadlineException("The request ran out of time.") { NotStarted = notStarted };
+
     // The deadline is ambient for the call it was opened for, and a wait ended by it says so.
     [Fact]
     public async Task T66_a_wait_under_an_ambient_deadline_shorter_than_its_timeout_ends_as_a_request_timeout()
@@ -317,6 +365,7 @@ public sealed class RequestDeadlineTests
         public TimeSpan SnapshotCost { get; set; }
         public TimeSpan? ReadySince { get; set; }
         public Exception? SnapshotFailure { get; set; }
+        public int SnapshotFailureOn { get; set; } = 1;
         public int SnapshotCount { get; private set; }
         public FakeProcessRunner Runner { get; } = new();
 
@@ -339,7 +388,8 @@ public sealed class RequestDeadlineTests
             {
                 scenario.SnapshotCount++;
                 scenario.Clock.Advance(scenario.SnapshotCost);
-                if (scenario.SnapshotFailure is not null) throw scenario.SnapshotFailure;
+                if (scenario.SnapshotFailure is not null && scenario.SnapshotCount == scenario.SnapshotFailureOn)
+                    throw scenario.SnapshotFailure;
                 bool ready = scenario.ReadySince is TimeSpan since &&
                     scenario.Clock.UtcNow - DateTimeOffset.UnixEpoch >= since;
                 return Task.FromResult(new SemanticNode
