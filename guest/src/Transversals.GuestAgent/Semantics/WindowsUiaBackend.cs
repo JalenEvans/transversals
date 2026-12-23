@@ -196,16 +196,34 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             bool matchedWindow = false;
             // Threads already found hung this snapshot: their other windows are skipped without another ping.
             HashSet<uint> hungThreads = [];
-            // Set when a skipped window could have matched the scope; an unmatched scope then fails as
-            // unreadable (TIMEOUT) rather than NOT_FOUND.
-            bool unreadableCandidate = false;
+            // Skipped windows that could have matched the scope: an unmatched scope then fails as unreadable
+            // (TIMEOUT), or as ELEVATED_TARGET if every one was elevated, rather than NOT_FOUND.
+            int elevatedCandidates = 0;
+            int unreadableCandidates = 0;
+            // Elevation by process id, read once per snapshot.
+            Dictionary<uint, bool> elevatedProcesses = [];
 
             foreach (IntPtr hwnd in TopLevelWindowHandles(scope))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (IsGhostWindow(hwnd))
                 {
-                    unreadableCandidate |= RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes);
+                    if (RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes)) unreadableCandidates++;
+                    continue;
+                }
+
+                // A window of a process above the agent's integrity level cannot be read (UIPI). Checked before the
+                // ping, so no message is sent to it; it is skipped and reported like an unreadable window.
+                uint threadId = GetWindowThreadProcessId(hwnd, out uint processId);
+                if (!elevatedProcesses.TryGetValue(processId, out bool elevated))
+                {
+                    elevated = ProcessIntegrity.IsElevated(processId);
+                    elevatedProcesses[processId] = elevated;
+                }
+
+                if (elevated)
+                {
+                    if (RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes)) elevatedCandidates++;
                     continue;
                 }
 
@@ -213,19 +231,18 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                 TimeSpan snapshotLeft = SnapshotBudget - snapshotClock.Elapsed;
                 if (snapshotLeft <= TimeSpan.Zero)
                 {
-                    unreadableCandidate |= RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes);
+                    if (RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes)) unreadableCandidates++;
                     continue;
                 }
 
                 // A hung window makes every UIA call on it wait out the native timeouts. Detect it up front with a
                 // cheap ping and skip it without touching UIA.
-                uint threadId = GetWindowThreadProcessId(hwnd, out _);
                 WindowResponse response = hungThreads.Contains(threadId) ? WindowResponse.Hung : Ping(hwnd);
                 if (response == WindowResponse.Closed) continue;
                 if (response == WindowResponse.Hung)
                 {
                     if (threadId != 0) hungThreads.Add(threadId);
-                    unreadableCandidate |= RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes);
+                    if (RecordUnreadableWindow(hwnd, scope, truncationReasons, ref omittedNodes)) unreadableCandidates++;
                     continue;
                 }
 
@@ -249,8 +266,12 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                     // (skipped once rather than per element). knownMatch: UIA confirmed the scope match before the
                     // failure. A skipped window does not count as matched.
                     ReleaseElements(build);
-                    unreadableCandidate |= RecordUnreadableWindow(
-                        hwnd, scope, truncationReasons, ref omittedNodes, knownMatch: build.ScopeMatched);
+                    if (RecordUnreadableWindow(
+                            hwnd, scope, truncationReasons, ref omittedNodes, knownMatch: build.ScopeMatched))
+                    {
+                        unreadableCandidates++;
+                    }
+
                     continue;
                 }
 
@@ -275,8 +296,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
 
             if (requiresWindowMatch && !matchedWindow)
             {
-                // A skipped window could have matched: report TIMEOUT (unreadable), not NOT_FOUND (absent).
-                if (unreadableCandidate) throw new SemanticWindowUnreadableException();
+                // A skipped window could have matched: report it as unreadable (or elevated), not NOT_FOUND.
+                if (elevatedCandidates + unreadableCandidates > 0)
+                    throw UnreadableScopeError(elevatedCandidates, unreadableCandidates);
                 throw new SemanticNotFoundException("No window matched the requested scope.");
             }
 
@@ -749,6 +771,10 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             // Neither call sends a message, so both are safe on a hung window.
             if (!IsWindow(registered.Window))
                 throw new SemanticElementUnavailableException("The UI Automation element's window has closed.");
+            // UIPI blocks reading or driving it; checked without sending a message.
+            GetWindowThreadProcessId(registered.Window, out uint processId);
+            if (ProcessIntegrity.IsElevated(processId))
+                throw new SemanticElevatedTargetException(SemanticElevatedTargetException.WindowMessage);
             // Fail fast instead of waiting out the native timeouts (and again in the read or action that follows).
             if (IsHungAppWindow(registered.Window))
                 throw new SemanticOperationTimeoutException("The UI Automation element's window is not responding.");
@@ -1111,6 +1137,16 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             ReleaseQuietly(parent);
         }
     }
+
+    // The error for a scope whose matching windows were all skipped. ELEVATED_TARGET (not retryable) only if every
+    // skipped match was elevated: waiting does not change that. If any was unreadable for another reason (hung,
+    // failed, Ghost, out of budget) it may recover, so it stays the retryable TIMEOUT.
+    internal static SemanticException UnreadableScopeError(int elevatedMatches, int otherUnreadableMatches) =>
+        elevatedMatches > 0 && otherUnreadableMatches == 0
+            ? new SemanticElevatedTargetException(
+                "Every window matching the requested scope belongs to a process running at a higher integrity level " +
+                "(elevated); the agent cannot read or control it.")
+            : new SemanticWindowUnreadableException();
 
     // Whether a skipped (unread) window could have satisfied the scope, using Win32 only so it is safe on
     // a hung window. ProcessId is already prefiltered, and a scoped handle is the window itself.

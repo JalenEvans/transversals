@@ -263,6 +263,9 @@ internal static class HostCommands
 
         if (!messenger.Exists(handle))
             throw new SemanticNotFoundException($"window_input: no window with handle {handle}.");
+        // Windows would silently drop the messages (UIPI); refuse before sending anything.
+        if (messenger.IsElevatedTarget(handle))
+            throw new SemanticElevatedTargetException(SemanticElevatedTargetException.WindowMessage);
         send();
         return new { completed = true };
     }

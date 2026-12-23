@@ -191,6 +191,14 @@ public sealed class WindowsWindowMessenger : IWindowMessenger
         }
     }
 
+    // UIPI drops messages from this agent to a window of a higher-integrity process. No message is sent here.
+    public bool IsElevatedTarget(long handle)
+    {
+        if (handle == 0) return false;
+        GetWindowThreadProcessId(new IntPtr(handle), out uint processId);
+        return Semantics.ProcessIntegrity.IsElevated(processId);
+    }
+
     public void Click(long handle, int? x, int? y, MouseButton button, bool isDouble)
     {
         IntPtr hwnd = new(handle);

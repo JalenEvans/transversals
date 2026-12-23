@@ -375,7 +375,14 @@ describe("H-5 agent unavailable", () => {
 });
 
 describe("H-6 agent error mapping", () => {
-  it.each(["INVALID_REQUEST", "CAPABILITY_UNAVAILABLE", "BACKEND_FAILURE", "NOT_FOUND", "TIMEOUT"])(
+  it.each([
+    "INVALID_REQUEST",
+    "CAPABILITY_UNAVAILABLE",
+    "BACKEND_FAILURE",
+    "NOT_FOUND",
+    "TIMEOUT",
+    "ELEVATED_TARGET",
+  ])(
     "run_powershell surfaces agent %s as the same operator error code",
     async (code) => {
       const agent = createFakeGuestAgent({
@@ -434,6 +441,30 @@ describe("H-6 agent error mapping", () => {
     });
 
     expect(errorOf(result)).toMatchObject({ code: "NOT_FOUND", commandIndex: 1 });
+  });
+
+  // The target window runs at a higher integrity level than the agent: nothing can be done to it until the
+  // agent runs elevated too, so the code is surfaced as such, not as a protocol failure or a retryable TIMEOUT.
+  it("surfaces ELEVATED_TARGET from a ui_interact batch with its command index", async () => {
+    const agent = createFakeGuestAgent({
+      handlers: {
+        snapshot: () => ({ id: "root", role: "Pane", capabilities: [], children: [] }),
+        find: () => {
+          throw new AgentFailure("ELEVATED_TARGET", "the target window runs elevated");
+        },
+      },
+    });
+    const { call } = await connect(BASE_ENV, {
+      runCommand: fakePrlctl(),
+      spawnProcess: agent.spawnProcess,
+    });
+
+    const result = await call("ui_interact", {
+      vmId: VM_ID,
+      commands: [{ type: "snapshot" }, { type: "find", locator: { name: "Anything" } }],
+    });
+
+    expect(errorOf(result)).toMatchObject({ code: "ELEVATED_TARGET", commandIndex: 1 });
   });
 });
 

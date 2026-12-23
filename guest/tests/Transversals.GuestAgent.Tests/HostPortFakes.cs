@@ -104,6 +104,9 @@ internal sealed class FakeWindowMessenger : IWindowMessenger
         ["ctrl", "shift", "alt", "win", "enter", "tab", "esc", "a", "c", "s", "v", "f4"];
 
     public bool WindowExists { get; set; } = true;
+
+    /// <summary>Handles whose process runs at a higher integrity level than the agent.</summary>
+    public HashSet<long> ElevatedHandles { get; } = [];
     public List<long> ExistsQueries { get; } = [];
     public List<(long Handle, string Text)> SetTexts { get; } = [];
     public List<(long Handle, string Text)> TypedTexts { get; } = [];
@@ -119,6 +122,8 @@ internal sealed class FakeWindowMessenger : IWindowMessenger
     }
 
     public bool IsKnownKey(string key) => KnownKeys.Contains(key);
+
+    public bool IsElevatedTarget(long handle) => ElevatedHandles.Contains(handle);
 
     /// <summary>When set, SetText, TypeText, SendChord, and Click throw it instead of recording the call.</summary>
     public Exception? Failure { get; set; }

@@ -183,7 +183,8 @@ type ErrorCode =
   | "ELEMENT_UNAVAILABLE"
   | "ACCESS_DENIED"
   | "TIMEOUT"
-  | "BACKEND_FAILURE";
+  | "BACKEND_FAILURE"
+  | "ELEVATED_TARGET";
 
 export class OperatorError extends Error {
   readonly code: ErrorCode;
@@ -677,7 +678,9 @@ const SEMANTIC_COMMANDS_DESCRIPTION = [
   'ref: a reference from a snapshot/find result, or "$last" (the element from the most recent find, assert or wait in this batch; after a snapshot, its root).',
   "Errors: a ref whose window closed or that was removed from its parent fails with ELEMENT_UNAVAILABLE; a window that does not respond fails with TIMEOUT. " +
     "After a TIMEOUT from interact the outcome is unknown (the action may still take effect): check with find or assert before retrying. " +
-    "A scoped snapshot/find whose only matching windows could not be read fails with TIMEOUT, not NOT_FOUND.",
+    "A scoped snapshot/find whose only matching windows could not be read fails with TIMEOUT, not NOT_FOUND. " +
+    "A window of a process running elevated (above the agent's integrity level) cannot be read or controlled: it is skipped like an unreadable window, " +
+    "and a ref in it, or a scope whose only matching windows are elevated, fails with ELEVATED_TARGET (do not retry; it cannot succeed until the agent runs elevated too).",
   "locator: at least one of automationId, role, name, text, value, ancestor, descendant, sibling (nested locators); optional fuzzy, index.",
   "scope (all optional; window filters combine): processId, windowHandle (top-level HWND from list_windows; use it to target one of several windows of the same app), windowName (a top-level window's title as list_windows shows it, or its UI Automation name; case-insensitive), windowLocator, maxDepth default 12 (0-64), maxNodes default 1000 (1-10000).",
   'assertion: {"property", plus at least one of "equals", "notEquals", "contains" (strings) or "exists" (boolean: value is non-empty)}.',
@@ -838,6 +841,7 @@ const WINDOW_INPUT_DESCRIPTION =
   "settext likewise reports delivery only (except after a send timeout, below): a control may reject or truncate text over its own length limit. " +
   "If the settext send times out, the text is read back and an exact match counts as success. " +
   "settext to a target that does not respond, or type that runs past its 25 s limit, returns TIMEOUT. " +
+  "A window of a process running elevated (above the agent's integrity level) is refused with ELEVATED_TARGET before anything is sent (do not retry). " +
   "type inserts at the control's caret/selection: after settext a standard edit's caret is at the start and some controls (e.g. Delphi comboboxes) keep the text selected, " +
   "so typed text may prepend or replace. To set a whole value, use settext with the full text; it is also the right choice for bulk text, since type posts one message per character and slows down on busy targets. " +
   "Windows that are not Unicode (ANSI) may show '?' for characters outside their code page. " +
@@ -966,7 +970,7 @@ export function createServer(operator: Operator): McpServer {
     "ui_snapshot",
     "Capture a bounded semantic UI Automation tree from the guest. " +
       "Windows or elements that could not be read (not responding, failing or too slow) are skipped and reported in truncation as elementError; " +
-      "if the scope's only matching windows could not be read, it fails with TIMEOUT, not NOT_FOUND.",
+      "if the scope's only matching windows could not be read, it fails with TIMEOUT, not NOT_FOUND; if they all belong to elevated processes, it fails with ELEVATED_TARGET (do not retry).",
     z.looseObject({ vmId: vmIdSchema, scope: z.unknown().optional() }),
     ({ vmId, scope }) =>
       scope === undefined
@@ -982,7 +986,7 @@ export function createServer(operator: Operator): McpServer {
     "ui_find",
     "Find one guest UI element with a semantic locator. " +
       "The match carries truncation with reason elementError when the snapshot skipped elements it could not read; " +
-      "if the scope's only matching windows could not be read, it fails with TIMEOUT, not NOT_FOUND.",
+      "if the scope's only matching windows could not be read, it fails with TIMEOUT, not NOT_FOUND; if they all belong to elevated processes, it fails with ELEVATED_TARGET (do not retry).",
     z.looseObject({
       vmId: vmIdSchema,
       locator: z.unknown(),

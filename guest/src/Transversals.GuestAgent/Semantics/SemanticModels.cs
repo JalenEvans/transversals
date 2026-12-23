@@ -126,6 +126,7 @@ public static class SemanticErrorCodes
     public const string AccessDenied = "ACCESS_DENIED";
     public const string Timeout = "TIMEOUT";
     public const string BackendFailure = "BACKEND_FAILURE";
+    public const string ElevatedTarget = "ELEVATED_TARGET";
 }
 
 public class SemanticException : Exception
@@ -229,4 +230,16 @@ public sealed class SemanticBackendException : SemanticException
 {
     public SemanticBackendException(string message, Exception? innerException = null)
         : base(SemanticErrorCodes.BackendFailure, message, innerException) { }
+}
+
+// The target runs at a higher integrity level than the agent (e.g. elevated), so Windows blocks reading or
+// driving it (ELEVATED_TARGET). Not retryable: waiting does not change it.
+public sealed class SemanticElevatedTargetException : SemanticException
+{
+    /// <summary>For one target window (window_input, live reads and actions).</summary>
+    public const string WindowMessage =
+        "The target window belongs to a process running at a higher integrity level (elevated); the agent cannot read or control it.";
+
+    public SemanticElevatedTargetException(string message, Exception? innerException = null)
+        : base(SemanticErrorCodes.ElevatedTarget, message, innerException) { }
 }

@@ -31,6 +31,7 @@ const GUEST_ERROR_CODES = new Set([
   "ACCESS_DENIED",
   "TIMEOUT",
   "BACKEND_FAILURE",
+  "ELEVATED_TARGET",
 ]);
 
 export type SemanticLocator = {
