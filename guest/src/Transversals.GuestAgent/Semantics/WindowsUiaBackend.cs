@@ -845,15 +845,17 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             IsPassword = ReadIsPassword(element, deadline),
         };
 
+        // A password field's content never leaves the guest: its Value and Text are not even read (the Value
+        // capability and the Name, its label, are still reported).
         if (PatternOrNull<IUIAutomationValuePattern>(element, UIA_PatternIds.UIA_ValuePatternId, deadline)
             is { } valuePattern)
         {
-            node.Value = EmptyToNull(ReadOrNull(() => deadline.Call(() => valuePattern.CurrentValue)));
+            if (!node.IsPassword) node.Value = EmptyToNull(ReadOrNull(() => deadline.Call(() => valuePattern.CurrentValue)));
             node.Capabilities.Add("Value");
         }
 
-        if (PatternOrNull<IUIAutomationTextPattern>(element, UIA_PatternIds.UIA_TextPatternId, deadline)
-            is { } textPattern)
+        if (!node.IsPassword &&
+            PatternOrNull<IUIAutomationTextPattern>(element, UIA_PatternIds.UIA_TextPatternId, deadline) is { } textPattern)
         {
             string? text = ReadOrNull(() => ReadText(textPattern, deadline))?.TrimEnd('\r', '\n');
             node.Text = EmptyToNull(text);
@@ -1051,9 +1053,10 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         string? automationId,
         Deadline deadline)
     {
+        // A password field's text is never read into a candidate summary.
         string? text = null;
-        if (PatternOrNull<IUIAutomationTextPattern>(element, UIA_PatternIds.UIA_TextPatternId, deadline)
-            is { } textPattern)
+        if (!ReadIsPassword(element, deadline) &&
+            PatternOrNull<IUIAutomationTextPattern>(element, UIA_PatternIds.UIA_TextPatternId, deadline) is { } textPattern)
         {
             text = EmptyToNull(ReadOrNull(() => ReadText(textPattern, deadline))?.TrimEnd('\r', '\n'));
         }

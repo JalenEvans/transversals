@@ -117,7 +117,7 @@ public sealed class SemanticSession
             // Check the element as it is now (e.g. after a write earlier in the batch), not the snapshot clone.
             // The live node keeps the original reference and id; the stored entry is left as is.
             SemanticNode live = await refreshable.ReadAsync(current.BackendId, cancellationToken).ConfigureAwait(false);
-            node = live.ShallowCopy();
+            node = Redacted(live.ShallowCopy());
             node.Id = current.Node.Id;
             node.Reference = reference;
         }
@@ -230,6 +230,7 @@ public sealed class SemanticSession
             Truncation = source.Truncation,
             IsPassword = source.IsPassword,
         };
+        Redacted(clone);
         _references[reference] = new CurrentElement(_generation, backendId, clone);
         foreach (SemanticNode child in source.Children)
         {
@@ -259,6 +260,20 @@ public sealed class SemanticSession
         "close" or "minimize" or "maximize" or "restore" => "Window",
         _ => kind.Trim(),
     };
+
+    // Every node a result can come from passes through here (the snapshot clone and the live read), so a password
+    // field's content cannot leave the guest even if a backend hands it over: Value and Text are removed, Name (its
+    // label) is kept. Locators and assertions then see those properties as absent.
+    private static SemanticNode Redacted(SemanticNode node)
+    {
+        if (node.IsPassword)
+        {
+            node.Value = null;
+            node.Text = null;
+        }
+
+        return node;
+    }
 
     // Longest lastObserved reported, in UTF-16 code units (a prefix, never splitting a surrogate pair).
     private const int LastObservedCap = 1024;
