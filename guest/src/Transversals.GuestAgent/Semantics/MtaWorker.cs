@@ -5,9 +5,10 @@ namespace Transversals.GuestAgent.Semantics;
 /// <summary>
 /// One long-lived background thread in the multithreaded apartment (MTA) that owns no windows, running queued
 /// work one item at a time. The UI Automation backend is called from async code on arbitrary threads (which may
-/// be STA or own windows, where UI Automation client calls are unsupported or can deadlock), so its clients and
-/// elements are created and used only here. Not a thread per call: a stalled call is bounded by the native
-/// client's own timeouts and then returns this thread to the queue.
+/// be STA or own windows, where UI Automation client calls are unsupported or can deadlock), so its client and
+/// elements are created and used only here. UI Automation's timeouts are also process-wide, and a value write
+/// raises one while it runs, so no other thread may make UI Automation calls. Not a thread per call: a stalled
+/// call is bounded by the native client's own timeouts and then returns this thread to the queue.
 /// </summary>
 internal sealed class MtaWorker : IDisposable
 {

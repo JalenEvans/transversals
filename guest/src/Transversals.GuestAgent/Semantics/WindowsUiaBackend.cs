@@ -19,16 +19,17 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     private bool _disposed;
 
     // Created, warmed, and used only on the worker thread.
-    private IUIAutomation6? _readClient;
-    private IUIAutomation6? _writeClient;
+    private IUIAutomation6? _client;
     private long _generation;
     private int _valueReadBackCount;
 
     // The native client bounds every call into a provider itself (ConnectionTimeout, TransactionTimeout), so a
-    // stalled provider fails the call with a timeout instead of holding it. The budgets below are cooperative:
-    // they are checked between elements and between windows, so one window or snapshot can overrun its budget by
-    // at most one element's reads. They do not bound a whole request, so a multi-command batch can still exceed
-    // the host's 30 s request limit (known limit).
+    // stalled provider fails the call with a timeout instead of holding it. Those two timeouts are PROCESS-WIDE:
+    // the last value set, through any client, applies to every client, element and pattern in the process. So
+    // there is one client, and every UI Automation call in the agent must stay on the single worker thread;
+    // otherwise a call elsewhere could run under a value write's longer timeout. The budgets below are cooperative:
+    // they are checked before each native call, so one can be overrun by at most one call. The whole request is
+    // bounded separately (RequestDeadline).
     /// <summary>Budget for building one top-level window's tree.</summary>
     internal TimeSpan WindowBudget { get; init; } = TimeSpan.FromSeconds(8);
 
@@ -41,25 +42,27 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     /// <summary>Native client limit for one call into a provider (reads, snapshots, and actions).</summary>
     internal TimeSpan TransactionTimeout { get; init; } = TimeSpan.FromSeconds(4);
 
-    /// <summary>Native client limit for one value write, on its own client.</summary>
+    /// <summary>Native limit for one value write; in force only while SetValue runs (see SetValueWithWriteTimeout).</summary>
     internal TimeSpan WriteTransactionTimeout { get; init; } = TimeSpan.FromSeconds(12);
 
     /// <summary>
     /// Budget for one live read or action, checked before each native call (a call already started runs to its
     /// native timeout, see <see cref="NativeWorstCase"/>). A value write's SetValue starts within it; the
     /// confirmation after a write timeout (the wait and one read-back) is not under this budget but is capped by
-    /// the request deadline. Worst case without a request deadline: LiveCallBudget (plus one call's overrun) +
-    /// 1.3 x WriteTransactionTimeout + TransactionTimeout + 1.3 x TransactionTimeout.
+    /// the request deadline. Worst case without a request deadline: LiveCallBudget + 1.3 x WriteTransactionTimeout +
+    /// TransactionTimeout + 1.3 x TransactionTimeout.
     /// </summary>
     internal TimeSpan LiveCallBudget { get; init; } = TimeSpan.FromSeconds(8);
 
     /// <summary>
-    /// Measured: the native client reports UIA_E_TIMEOUT after about 1.18 x its timeout, at most 1.3 x (and a
-    /// connection-bound call after 1.2-1.3 x ConnectionTimeout). A WM_NULL ping takes exactly its own cap.
+    /// Budgeting factor. Measured: the native client reports UIA_E_TIMEOUT after about 1.2-1.3 x its timeout
+    /// (SetValue at 12 s: 13.98-15.38 s, one outlier of 17.1 s; a read at 4 s: at most 5.36 s; a connection-bound
+    /// call: 1.2-1.3 x ConnectionTimeout). The few calls that run past it are absorbed by the request margin
+    /// (NdjsonProtocolHandler.RequestMargin).
     /// </summary>
     internal const double NativeTimeoutOvershoot = 1.3;
 
-    /// <summary>The real worst-case length of one native UI Automation call with this timeout.</summary>
+    /// <summary>The length to budget for one native UI Automation call with this timeout.</summary>
     internal static TimeSpan NativeWorstCase(TimeSpan timeout) => timeout * NativeTimeoutOvershoot;
 
     /// <summary>How many post-timeout value read-backs this backend has made (for tests).</summary>
@@ -101,7 +104,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             cancellationToken);
     }
 
-    /// <summary>Releases the held native elements and clients and ends the worker thread.</summary>
+    /// <summary>Releases the held native elements and client and ends the worker thread.</summary>
     public void Dispose()
     {
         MtaWorker? worker;
@@ -129,17 +132,16 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         return worker.InvokeAsync(work, cancellationToken);
     }
 
-    // Reads, snapshots, and every action except value writes.
-    private IUIAutomation6 ReadClient => _readClient ??= CreateClient(TransactionTimeout);
-
-    // Value writes: a longer transaction timeout, so a provider that acknowledges a write late still succeeds.
-    private IUIAutomation6 WriteClient => _writeClient ??= CreateClient(WriteTransactionTimeout);
+    // Every operation gets the client from here before its first UI Automation call. Creating it sets the
+    // (process-wide) timeouts, so after a failed restore dropped it (SetValueWithWriteTimeout) no call runs before
+    // the read timeout is back in force.
+    private IUIAutomation6 Client => _client ??= CreateClient();
 
     private const int ClassNotRegistered = unchecked((int)0x80040154); // REGDB_E_CLASSNOTREG
 
-    private IUIAutomation6 CreateClient(TimeSpan transactionTimeout)
+    private IUIAutomation6 CreateClient()
     {
-        // IUIAutomation6 (and so per-client timeouts) needs Windows 10 version 1809 or later. Report an older
+        // IUIAutomation6 (and so settable timeouts) needs Windows 10 version 1809 or later. Report an older
         // system as an unsupported capability rather than a cast failure (BACKEND_FAILURE).
         object instance;
         try
@@ -158,7 +160,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
 
         client.ConnectionTimeout = Milliseconds(ConnectionTimeout);
-        client.TransactionTimeout = Milliseconds(transactionTimeout);
+        client.TransactionTimeout = Milliseconds(TransactionTimeout);
         // As the managed client did: pattern calls do not move focus (the 'focus' action still calls SetFocus).
         client.AutoSetFocus = 0;
         // A cold client's first calls can fail (E_FAIL) when made concurrently; warm it here, on the thread that
@@ -176,10 +178,13 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     private void ReleaseNativeState()
     {
         _registry.Dispose();
-        ReleaseQuietly(_readClient);
-        ReleaseQuietly(_writeClient);
-        _readClient = null;
-        _writeClient = null;
+        DropClient();
+    }
+
+    private void DropClient()
+    {
+        ReleaseQuietly(_client);
+        _client = null;
     }
 
     private SemanticNode Snapshot(SemanticScope scope, RequestDeadline? request, CancellationToken cancellationToken)
@@ -192,7 +197,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         bool registered = false;
         try
         {
-            IUIAutomation6 client = ReadClient;
+            IUIAutomation6 client = Client;
             Stopwatch snapshotClock = Stopwatch.StartNew();
 
             IUIAutomationElement desktop = client.GetRootElement();
@@ -369,7 +374,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             Deadline deadline = LiveDeadline(request);
             // Window checks first: no UIA call is made for a closed or already hung window.
             RegisteredElement registered = LiveElement(backendId);
-            EnsureAttached(registered, ReadClient, deadline);
+            EnsureAttached(registered, Client, deadline);
             SemanticNode node = ReadNode(registered.Element, deadline);
             node.Id = backendId;
             if (registered.IsDesktopRoot) node.Role = "Desktop"; // as in the snapshot
@@ -394,7 +399,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                 EnsureTimeForValueWrite(request);
             // Window checks first: no UIA call is made for a closed or already hung window.
             RegisteredElement registered = LiveElement(id);
-            EnsureAttached(registered, ReadClient, deadline);
+            EnsureAttached(registered, Client, deadline);
             Act(registered, action, deadline);
         }
         catch (Exception error) when (error is not OperationCanceledException && error is not SemanticException)
@@ -450,7 +455,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                 break;
             }
             case "select":
-                Select(element, action.Value, ReadClient, deadline);
+                Select(element, action.Value, Client, deadline);
                 break;
             case "expand":
             {
@@ -513,15 +518,8 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         }
     }
 
-    // Every write-client call (the lookups in AcquireForWrite and SetValue) can run for the write timeout, so it
-    // starts only if the request has time for its worst case; the request then never cuts one off part way.
-    // Otherwise nothing is written (not started). The confirmation is capped separately (WriteValue).
-    private T WriteClientCall<T>(Deadline deadline, Func<T> call)
-    {
-        EnsureTimeForValueWrite(deadline.Request);
-        return deadline.Call(call);
-    }
-
+    // SetValue starts only if the request has time for its worst case, so the request never cuts it off part way;
+    // otherwise nothing is written (not started). The confirmation is capped separately (WriteValue).
     private void EnsureTimeForValueWrite(RequestDeadline? request)
     {
         if (request is not null && request.Remaining < NativeWorstCase(WriteTransactionTimeout))
@@ -529,41 +527,44 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                 "The request does not have enough time left for the value write; nothing was written.") { NotStarted = true };
     }
 
-    // The write goes through the write client (its longer timeout lets a late acknowledgement succeed), on an
-    // element obtained through that client. If the write still times out, one read-back through the read client
-    // on the snapshot's element decides it (see SetValueTolerant). Every call up to and including SetValue
-    // starts only within the live budget. The confirmation is capped by the request deadline instead: the wait
-    // gets at most the time left, and the read-back starts only if its worst case fits; if the request runs out
-    // first, the write's outcome is unknown and the result is a request deadline timeout (in progress).
+    // Only SetValue runs under the longer write timeout (it lets a late acknowledgement succeed); getting the
+    // pattern before it and the read-back after it run under the read timeout, on the same pattern. If the write
+    // times out, one read-back decides it (see SetValueTolerant). Every call up to and including SetValue starts
+    // only within the live budget. The confirmation is capped by the request deadline instead: the wait leaves
+    // room for the read-back, which starts only if its worst case fits; if the request runs out first, the
+    // write's outcome is unknown and the result is a request deadline timeout (in progress).
     private void WriteValue(RegisteredElement registered, string expected, Deadline deadline)
     {
         RequestDeadline? request = deadline.Request;
         bool confirmationCut = false;
-        IUIAutomationElement writable = AcquireForWrite(registered, deadline);
+        IUIAutomationValuePattern valuePattern = Pattern<IUIAutomationValuePattern>(
+            registered.Element, UIA_PatternIds.UIA_ValuePatternId, "Value", deadline);
+        deadline.Check();
+        EnsureTimeForValueWrite(request); // again: the time left has shrunk since the start
         try
         {
-            // A write-client call like the lookups: same start check (a refusal writes nothing).
-            IUIAutomationValuePattern valuePattern =
-                WriteClientCall(deadline, () => writable.GetCurrentPattern(UIA_PatternIds.UIA_ValuePatternId))
-                    as IUIAutomationValuePattern ?? throw MissingPattern("Value");
-            deadline.Check();
-            EnsureTimeForValueWrite(request); // again: the time left may have shrunk since the start
             SetValueTolerant(
-                () => valuePattern.SetValue(expected),
+                () => SetValueWithWriteTimeout(valuePattern, expected),
                 () =>
                 {
-                    // Runs inside SetValueTolerant's exception filter, where a throw would be swallowed: record
-                    // the cut and report "not confirmed"; the catch below turns it into the request timeout.
-                    TimeSpan waitCap = RequestDeadline.Cap(request, TransactionTimeout).Limit;
-                    if (waitCap > TimeSpan.Zero) WaitForStalledCallToEnd(registered, waitCap);
+                    // The read timeout could not be restored: a read-back would run under the write timeout, so
+                    // the write stays unconfirmed (its original timeout).
+                    if (_client is null) return null;
+
+                    // The window's thread is usually still inside SetValue, and a read-back would queue behind it
+                    // and use up its own timeout. Give the window a chance to finish first; read back either way.
+                    WaitForWindowToAnswer(
+                        registered.OwnHandle != IntPtr.Zero ? registered.OwnHandle : registered.Window,
+                        ConfirmationWaitCap(TransactionTimeout, request?.Remaining));
                     if (request is not null && request.Remaining < NativeWorstCase(TransactionTimeout))
                     {
+                        // A throw here would count as "not confirmed" (ValueApplied); the catch below reports it.
                         confirmationCut = true;
                         return null;
                     }
 
                     Interlocked.Increment(ref _valueReadBackCount);
-                    return ReadValue(registered.Element);
+                    return valuePattern.CurrentValue;
                 },
                 expected);
         }
@@ -573,44 +574,54 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                 "The request ran out of time before the value write could be confirmed; the write may have applied.",
                 error);
         }
+    }
+
+    // Raises the process-wide transaction timeout for SetValue alone. A change applies at once to elements and
+    // patterns already obtained, in both directions, and costs microseconds. The restore is in a finally, so it
+    // has run before SetValueTolerant's catch body waits or reads back.
+    private void SetValueWithWriteTimeout(IUIAutomationValuePattern valuePattern, string value)
+    {
+        IUIAutomation6 client = Client;
+        try
+        {
+            client.TransactionTimeout = Milliseconds(WriteTransactionTimeout);
+            valuePattern.SetValue(value);
+        }
         finally
         {
-            ReleaseQuietly(writable);
+            try
+            {
+                client.TransactionTimeout = Milliseconds(TransactionTimeout);
+            }
+            catch (Exception)
+            {
+                // Never go on under the write timeout: without a client, this write is not read back, and the next
+                // operation creates a new one, which sets the read timeout again or fails. The write's own result
+                // stands: replacing it with this error would report an applied write as failed.
+                DropClient();
+            }
         }
     }
 
-    // The element as the write client sees it. Elements keep the timeouts of the client that produced them, so
-    // the snapshot's (read-client) element would write under the read timeout. The runtime id comes from the
-    // snapshot's element (read client); the parent and the element itself come from the write client, and a
-    // top-level window or the desktop root is fetched by handle or as the root. If the write client cannot
-    // produce the element, the call fails: falling back to the read-client element would silently apply the
-    // wrong timeout.
-    private IUIAutomationElement AcquireForWrite(RegisteredElement registered, Deadline deadline)
+    // How long to wait for the window after a timed-out write: at most one read timeout, leaving room in what the
+    // request has left for the read-back's worst case plus slack for the wait's own overshoot.
+    internal static TimeSpan ConfirmationWaitCap(TimeSpan transactionTimeout, TimeSpan? remaining)
     {
-        IUIAutomation6 client = WriteClient;
-        if (registered.IsTopLevel)
-        {
-            return registered.Window == IntPtr.Zero
-                ? WriteClientCall(deadline, client.GetRootElement)
-                : WriteClientCall(deadline, () => client.ElementFromHandle(registered.Window));
-        }
+        if (remaining is not TimeSpan left) return transactionTimeout;
+        TimeSpan cap = left - (NativeWorstCase(transactionTimeout) + ConfirmationSlack);
+        if (cap <= TimeSpan.Zero) return TimeSpan.Zero;
+        return cap < transactionTimeout ? cap : transactionTimeout;
+    }
 
-        int[] runtimeId = deadline.Call(registered.Element.GetRuntimeId);
-        IUIAutomationElement? parent = WriteClientCall(deadline, () => client.RawViewWalker.GetParentElement(registered.Element));
-        if (parent is null)
-            throw new SemanticBackendException("UI Automation could not reach the element's parent for the write.");
-        try
-        {
-            IUIAutomationElement? found = WriteClientCall(deadline, () => parent.FindFirst(
-                TreeScope.TreeScope_Children,
-                client.CreatePropertyCondition(UIA_PropertyIds.UIA_RuntimeIdPropertyId, runtimeId)));
-            return found ?? throw new SemanticElementUnavailableException(
-                "The UI Automation element is no longer in its window.");
-        }
-        finally
-        {
-            ReleaseQuietly(parent);
-        }
+    private static readonly TimeSpan ConfirmationSlack = TimeSpan.FromSeconds(0.3);
+
+    // Waits, up to the cap, for the window's thread to answer a WM_NULL, which it cannot while a call holds it.
+    // Not WindowPing: SMTO_ABORTIFHUNG gives up at once on a window Windows already flags hung, the usual state
+    // after a write timeout. Without it the wait lasts until the window recovers or the cap passes. Best effort.
+    internal static void WaitForWindowToAnswer(IntPtr hwnd, TimeSpan cap)
+    {
+        if (hwnd == IntPtr.Zero || cap <= TimeSpan.Zero) return;
+        _ = SendMessageTimeout(hwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_BLOCK, Milliseconds(cap), out _);
     }
 
     private enum WindowBuildResult { NotMatched, NoNodeBudget, Built }
@@ -764,9 +775,6 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         /// <summary>The request deadline this call runs under, if any (for checks a plain budget cannot express).</summary>
         public RequestDeadline? Request => request;
 
-        /// <summary>Never spent.</summary>
-        public static Deadline None { get; } = new(TimeSpan.MaxValue, () => new InvalidOperationException());
-
         public void Check()
         {
             if (_clock.Elapsed >= budget) throw expired();
@@ -784,24 +792,6 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
             call();
         }
     }
-
-    // After a write times out, the provider's UI thread is usually still inside SetValue. A read-back sent now
-    // queues behind it, and a queued call can fail well before its own transaction timeout (measured: after
-    // ~1 s, while ~2 s of stall remained), leaving an applied write reported as TIMEOUT. So first wait, up to
-    // TransactionTimeout (or the time the request has left), for the element's window thread to answer a WM_NULL (it cannot while the call holds it);
-    // the read-back then runs on a free thread. Best effort: if the window does not answer, read back anyway.
-    private void WaitForStalledCallToEnd(RegisteredElement registered, TimeSpan cap)
-    {
-        IntPtr hwnd = registered.OwnHandle != IntPtr.Zero ? registered.OwnHandle : registered.Window;
-        if (hwnd == IntPtr.Zero) return;
-        _ = SendMessageTimeout(
-            hwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG | SMTO_BLOCK, Milliseconds(cap), out _);
-    }
-
-    // The read-back after a timed-out write: confirming a write already made is not cut off by the live budget.
-    private static string? ReadValue(IUIAutomationElement element) =>
-        Pattern<IUIAutomationValuePattern>(element, UIA_PatternIds.UIA_ValuePatternId, "Value", Deadline.None)
-            .CurrentValue;
 
     // An element registered by a snapshot: its top-level window (zero for the desktop root) and whether it is
     // that window (or the desktop root) itself.
@@ -1014,8 +1004,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
 
     // Some providers (e.g. DevExpress edits) apply the write but acknowledge it only after the client's timeout.
     // On a timeout (UIA_E_TIMEOUT, as TimeoutException or COMException), read the value back once: if it equals
-    // what was written, the write succeeded. Otherwise the exception filter is false and the original exception
-    // propagates unchanged.
+    // what was written, the write succeeded. Otherwise the original exception is rethrown.
+    // The read-back must stay in the catch body, not in the exception filter: a filter runs before the finally
+    // blocks inside `set`, so it would read back before `set` has restored the read timeout.
     // Internal for tests; must not reference UIA types so it is callable where UIA is unavailable.
     internal static void SetValueTolerant(Action set, Func<string?> read, string expected)
     {
@@ -1023,8 +1014,9 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         {
             set();
         }
-        catch (Exception error) when (UiaErrorTranslator.IsTimeout(error) && ValueApplied(read, expected))
+        catch (Exception error) when (UiaErrorTranslator.IsTimeout(error))
         {
+            if (!ValueApplied(read, expected)) throw;
         }
     }
 
@@ -1046,10 +1038,8 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
 
     private static T Pattern<T>(IUIAutomationElement element, int patternId, string capability, Deadline deadline)
         where T : class =>
-        PatternOrNull<T>(element, patternId, deadline) ?? throw MissingPattern(capability);
-
-    private static SemanticCapabilityException MissingPattern(string capability) =>
-        new($"The element does not expose the '{capability}' UI Automation pattern.");
+        PatternOrNull<T>(element, patternId, deadline) ??
+        throw new SemanticCapabilityException($"The element does not expose the '{capability}' UI Automation pattern.");
 
     private static void Scroll(IUIAutomationElement element, string? direction, Deadline deadline)
     {

@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -12,7 +14,7 @@ using System.Windows.Threading;
 namespace Transversals.GuestAgent.StallHost;
 
 /// <summary>
-/// Usage: StallHost.exe &lt;flagFile&gt; [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] &lt;title&gt;...
+/// Usage: StallHost.exe &lt;flagFile&gt; [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N] &lt;title&gt;...
 /// Shows one window per title, each on its own STA thread, containing
 /// - an element (AutomationId "stalling-element") whose UI Automation name read blocks while the flag file
 ///   exists (30 s cap), and
@@ -20,6 +22,10 @@ namespace Transversals.GuestAgent.StallHost;
 ///   with --transform=upper), then keeps SetValue from returning for N ms.
 /// - with --call-delay-ms=N, three elements ("slow-element-0".."2") whose every property read takes N ms while the
 ///   file "&lt;flagFile&gt;.slow" exists: a provider that is slow on each call but never stalls.
+/// With --edit-stall-ms=N each window is instead a plain Win32 window holding a native EDIT control (so UI
+/// Automation uses the system's HWND-based provider). Its change handler, on the UI thread and after the text is
+/// applied, busy-loops without pumping for N ms, once per new non-empty text, or until the file
+/// "&lt;flagFile&gt;.release" exists. "EDIT=&lt;handle&gt;" is printed before that window's "HWND=" line.
 /// Prints "HWND=&lt;handle&gt;" per window once it has rendered. Exits by itself after two minutes.
 /// </summary>
 internal static class Program
@@ -31,7 +37,7 @@ internal static class Program
         string[] titles = args.Skip(1).Where(argument => !argument.StartsWith("--", StringComparison.Ordinal)).ToArray();
         if (args.Length < 2 || titles.Length == 0)
         {
-            Console.Error.WriteLine("usage: StallHost <flagFile> [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] <title>...");
+            Console.Error.WriteLine("usage: StallHost <flagFile> [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N] <title>...");
             return 1;
         }
 
@@ -43,9 +49,16 @@ internal static class Program
         TimeSpan callDelay = TimeSpan.FromMilliseconds(int.Parse(
             Option(args, "--call-delay-ms=") ?? "0",
             CultureInfo.InvariantCulture));
+        TimeSpan editStall = TimeSpan.FromMilliseconds(int.Parse(
+            Option(args, "--edit-stall-ms=") ?? "0",
+            CultureInfo.InvariantCulture));
         foreach (string title in titles)
         {
-            Thread thread = new(() => RunWindow(title, flagFile, ackDelay, upperCase, callDelay))
+            Thread thread = new(() =>
+            {
+                if (editStall > TimeSpan.Zero) RunNativeEditWindow(title, flagFile + ".release", editStall);
+                else RunWindow(title, flagFile, ackDelay, upperCase, callDelay);
+            })
             {
                 IsBackground = true,
                 Name = $"StallHost {title}",
@@ -103,6 +116,71 @@ internal static class Program
         });
         Dispatcher.Run();
     }
+
+    private static void RunNativeEditWindow(string title, string releaseFile, TimeSpan stall)
+    {
+        const int WsOverlappedWindow = 0x00CF0000;
+        const int WsVisible = 0x10000000;
+        const uint WsChild = 0x40000000;
+        const uint WsBorder = 0x00800000;
+        const uint EsAutoHScroll = 0x0080;
+        const int WmCommand = 0x0111;
+        const int EnChange = 0x0300;
+
+        HwndSource source = new(new HwndSourceParameters(title, 360, 240)
+        {
+            WindowStyle = WsOverlappedWindow | WsVisible,
+            PositionX = 0,
+            PositionY = 0,
+        });
+        IntPtr edit = IntPtr.Zero;
+        int uiThread = Environment.CurrentManagedThreadId;
+        string stalledFor = string.Empty;
+        source.AddHook((IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+        {
+            if (message != WmCommand || lParam != edit || ((wParam.ToInt64() >> 16) & 0xFFFF) != EnChange ||
+                Environment.CurrentManagedThreadId != uiThread)
+            {
+                return IntPtr.Zero;
+            }
+
+            StringBuilder text = new(256);
+            GetWindowTextW(edit, text, text.Capacity);
+            if (text.Length == 0 || text.ToString() == stalledFor) return IntPtr.Zero;
+            stalledFor = text.ToString();
+
+            Stopwatch clock = Stopwatch.StartNew();
+            while (clock.Elapsed < stall && !File.Exists(releaseFile))
+                BusySpin(TimeSpan.FromMilliseconds(50));
+            return IntPtr.Zero;
+        });
+        edit = CreateWindowExW(
+            0, "EDIT", string.Empty, WsChild | WsVisible | WsBorder | EsAutoHScroll, 20, 20, 240, 24,
+            source.Handle, new IntPtr(1001), IntPtr.Zero, IntPtr.Zero);
+        if (edit == IntPtr.Zero)
+            throw new InvalidOperationException($"CreateWindowEx failed for the EDIT: {Marshal.GetLastWin32Error()}.");
+
+        long handle = source.Handle.ToInt64();
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+        {
+            lock (OutputLock)
+            {
+                Console.Out.WriteLine($"EDIT={edit.ToInt64()}");
+                Console.Out.WriteLine($"HWND={handle}");
+                Console.Out.Flush();
+            }
+        });
+        Dispatcher.Run();
+        GC.KeepAlive(source);
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowExW(
+        uint exStyle, string className, string windowName, uint style, int x, int y, int width, int height,
+        IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr window, StringBuilder text, int maxCount);
 
     private sealed class StallingNameElement(string flagFile) : FrameworkElement
     {

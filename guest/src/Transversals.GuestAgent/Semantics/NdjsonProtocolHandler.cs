@@ -48,9 +48,9 @@ public sealed class NdjsonProtocolHandler
     // ends 6 s earlier so one native call overshooting its budget still lands inside the host's limit.
     private static readonly TimeSpan HostBaseTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan HostMaxTimeout = TimeSpan.FromSeconds(300);
-    // Must stay >= the worst case of the longest read-client call that can start just before the deadline,
-    // WindowsUiaBackend.NativeWorstCase(TransactionTimeout), plus slack: today 6 s vs 1.3 x 4 s = 5.2 s. Changing
-    // TransactionTimeout means revisiting this. (Write-client calls start only if their worst case fits.)
+    // Must stay above the longest UI Automation call that can start just before the deadline: one under the read
+    // timeout (WindowsUiaBackend.TransactionTimeout, 4 s), measured at up to 5.36 s. Changing TransactionTimeout
+    // means revisiting this. (SetValue, under the longer write timeout, starts only if 1.3 x that timeout fits.)
     private static readonly TimeSpan RequestMargin = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(10);
 

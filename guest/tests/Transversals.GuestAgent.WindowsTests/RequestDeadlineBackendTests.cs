@@ -60,7 +60,7 @@ public sealed class RequestDeadlineBackendTests
     }
 
     // The check comes before anything else: every provider call blocks here (the UI thread of the window is
-    // spinning), so a write that looked anything up first, even through its write client, would take seconds.
+    // spinning), so a write that asked the provider for anything first would take seconds.
     [Fact]
     public async Task A_value_write_that_has_too_little_time_is_refused_before_any_provider_call()
     {
@@ -108,13 +108,12 @@ public sealed class RequestDeadlineBackendTests
         Assert.Equal(before, (await backend.ReadAsync(element.Id, CancellationToken.None)).Value);
     }
 
-    // The confirmation after a timed-out write (waiting for the stalled call to end, then one read-back) is
-    // bounded by the request too. The write starts with the time it has (SetValue needs 1.3 x 1 s), then the
-    // request loses 5 s (the test clock jumps) while SetValue is stalled, so about 2 s are left when the write
-    // times out. The wait is capped at that, and a read-back needs 1.3 x the 2 s read timeout (2.6 s) so it never
-    // starts: the confirmation stops at the deadline and reports it, instead of waiting out its own timeouts and
-    // reading back past the deadline. The provider applied the write and acknowledges it late, so the write did
-    // take effect: the failure is "in progress", not "not started".
+    // The confirmation after a timed-out write (waiting for the window, then one read-back) is bounded by the
+    // request too. The write starts with the time it has (SetValue needs 1.3 x 1 s), then the request loses 5 s
+    // (the test clock jumps) while SetValue is stalled, so under 2 s are left when the write times out. A
+    // read-back needs 1.3 x the 2 s read timeout (2.6 s), so there is neither a wait nor a read-back: the request
+    // deadline is reported at once, instead of the confirmation running on its own timeouts past it. The provider
+    // applied the write and acknowledges it late, so the write did take effect: "in progress", not "not started".
     [Fact]
     public async Task The_confirmation_of_a_timed_out_value_write_is_cut_off_by_the_request_deadline()
     {
@@ -148,9 +147,9 @@ public sealed class RequestDeadlineBackendTests
 
         Assert.False(error.NotStarted);
 
-        // Write timeout (1 s) plus the ~2 s the request had left, with room for scheduling.
-        // Confirming on its own timeouts would take 1 + 2 + 2 = 5 s.
-        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(4), $"The write took {elapsed.Elapsed.TotalSeconds:0.0} s.");
+        // Only the write timeout itself (1.16-1.43 s), with room for scheduling: ConfirmationWaitCap is zero here.
+        // A wait of the full 2 s read timeout, or of all the time left, would end at 3 s or later.
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(2.5), $"The write took {elapsed.Elapsed.TotalSeconds:0.0} s.");
 
         // The write did reach the provider: once its stall is over the value is what was written.
         await Task.Delay(ackDelay);

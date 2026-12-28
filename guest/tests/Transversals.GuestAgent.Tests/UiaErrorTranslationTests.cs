@@ -5,7 +5,7 @@ namespace Transversals.GuestAgent.Tests;
 
 // The native UI Automation client reports failures as COMException HRESULTs. The translation seam
 // (UiaErrorTranslator.Translate(Exception, string), internal static, no UI Automation types) maps them to the
-// semantic errors callers see, so it runs on macOS. Found by reflection so a missing seam fails only these tests.
+// semantic errors callers see, so it runs on macOS.
 public sealed class UiaErrorTranslationTests
 {
     private const int UiaTimeout = unchecked((int)0x80131505);

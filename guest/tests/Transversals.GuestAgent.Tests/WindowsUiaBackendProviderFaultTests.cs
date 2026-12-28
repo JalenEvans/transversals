@@ -71,6 +71,36 @@ public sealed class WindowsUiaBackendProviderFaultTests
         Assert.Same(timeout, thrown);
     }
 
+    // The setter raises the process-wide read timeout and restores it in a finally, so the read-back may only run
+    // once the setter has fully unwound. An exception filter would run before that finally.
+    [Fact]
+    public void Timed_out_write_is_read_back_only_after_the_setter_has_unwound()
+    {
+        List<string> calls = [];
+
+        WindowsUiaBackend.SetValueTolerant(
+            () =>
+            {
+                try
+                {
+                    calls.Add("set");
+                    throw new TimeoutException("not acknowledged");
+                }
+                finally
+                {
+                    calls.Add("set finally");
+                }
+            },
+            () =>
+            {
+                calls.Add("read");
+                return "COM7";
+            },
+            "COM7");
+
+        Assert.Equal(["set", "set finally", "read"], calls);
+    }
+
     [Fact]
     public void Acknowledged_write_does_not_read_the_value_back()
     {

@@ -4,10 +4,11 @@ using Transversals.GuestAgent.WindowsTests.UiaHarness;
 
 namespace Transversals.GuestAgent.WindowsTests;
 
-// A provider can apply a value write and still be slow to acknowledge it. Value writes use their own native
-// client with a longer WriteTransactionTimeout, so a late ack within that window is a plain success. If the
-// write still times out, the backend reads the value back once (under TransactionTimeout): an exact match means
-// the write succeeded, anything else stays TIMEOUT.
+// A provider can apply a value write and still be slow to acknowledge it. SetValue alone runs under the longer
+// WriteTransactionTimeout, so a late ack within it is a plain success. (UI Automation timeouts are process-wide
+// and the last value set wins, so the backend restores TransactionTimeout right after SetValue.) If the write
+// still times out, the backend waits for the window and reads the value back once, under TransactionTimeout: an
+// exact match means the write succeeded, anything else stays TIMEOUT.
 // The provider lives in the StallHost process (UI Automation calls serialize within one process).
 public sealed class StalledValueWriteTests
 {
@@ -15,10 +16,9 @@ public sealed class StalledValueWriteTests
     private static readonly TimeSpan SnapshotBudget = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(1);
 
-    // Timing for the read-back tests. The write must time out well before the provider acknowledges it, and the
-    // read-back, which queues behind the stalled SetValue on the provider's UI thread, must have a timeout well
-    // over the stall that remains: write timeout 1 s vs ack 3 s (2 s of margin before the ack could land inside
-    // the write timeout), and read timeout 4 s vs the ~2 s still left when the read-back starts.
+    // Timing for the read-back tests. The write must time out well before the provider acknowledges it: write
+    // timeout 1 s vs ack 3 s (2 s of margin before the ack could land inside the write timeout). The ~2 s of
+    // stall then left must fit inside the wait for the window and the read-back, each allowed the 4 s read timeout.
     private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan AckDelay = TimeSpan.FromSeconds(3);
@@ -71,8 +71,8 @@ public sealed class StalledValueWriteTests
         Assert.True(clock.Elapsed < WriteBound, $"The write took {clock.Elapsed.TotalSeconds:0.0} s.");
     }
 
-    // Reads time out after 1 s but writes are allowed 5 s, so a 3 s ack is just a slow success, with no
-    // read-back. This also pins that two native clients in one process keep separate timeouts.
+    // The write is allowed 5 s although reads are allowed only 1 s, so a 3 s ack is just a slow success, with no
+    // read-back.
     [Fact]
     public async Task Write_acknowledged_within_the_write_timeout_succeeds_without_a_read_back()
     {
