@@ -3,6 +3,19 @@ using System.IO;
 
 namespace Transversals.GuestAgent.WindowsTests.UiaHarness;
 
+/// <summary>The edit controls the helper can show in place of its WPF elements.</summary>
+internal enum EditFixture
+{
+    /// <summary>A native EDIT that records the text it received, then destroys itself in its change handler.</summary>
+    NativeDestroysItself,
+
+    /// <summary>The same with a WinForms TextBox disposing itself in TextChanged.</summary>
+    WinFormsDestroysItself,
+
+    /// <summary>A read-only native EDIT.</summary>
+    ReadOnly,
+}
+
 /// <summary>
 /// WPF windows in a separate StallHost process whose provider stalls on a name read while <see cref="Arm"/>ed.
 /// Out of process on purpose: UI Automation calls from other client threads in the same process block while
@@ -22,7 +35,7 @@ internal sealed class OutOfProcessStallWindow : IDisposable
     private readonly System.Text.StringBuilder _stderr = new();
     private readonly string _flagFile = Path.Combine(Path.GetTempPath(), $"transversals-stall-{Guid.NewGuid():N}.flag");
 
-    private OutOfProcessStallWindow(int windowCount, bool armed, TimeSpan? valueAckDelay, bool upperCaseValue, TimeSpan? callDelay, TimeSpan? editStall)
+    private OutOfProcessStallWindow(int windowCount, bool armed, TimeSpan? valueAckDelay, bool upperCaseValue, TimeSpan? callDelay, TimeSpan? editStall, EditFixture? edit)
     {
         string helper = Path.Combine(AppContext.BaseDirectory, "StallHost", "Transversals.GuestAgent.StallHost.exe");
         if (!File.Exists(helper))
@@ -42,6 +55,16 @@ internal sealed class OutOfProcessStallWindow : IDisposable
         if (upperCaseValue) start.ArgumentList.Add("--transform=upper");
         if (callDelay is TimeSpan perCall) start.ArgumentList.Add($"--call-delay-ms={(int)perCall.TotalMilliseconds}");
         if (editStall is TimeSpan onChange) start.ArgumentList.Add($"--edit-stall-ms={(int)onChange.TotalMilliseconds}");
+        if (edit is EditFixture fixture)
+        {
+            start.ArgumentList.Add(fixture switch
+            {
+                EditFixture.NativeDestroysItself => "--edit-destroy=native",
+                EditFixture.WinFormsDestroysItself => "--edit-destroy=winforms",
+                _ => "--edit-readonly",
+            });
+        }
+
         for (int index = 0; index < windowCount; index++)
             start.ArgumentList.Add($"Transversals stall host {Guid.NewGuid():N}");
         _process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the StallHost helper.");
@@ -98,8 +121,13 @@ internal sealed class OutOfProcessStallWindow : IDisposable
 
     public long WindowHandle => WindowHandles[0];
 
-    /// <summary>The native EDIT of the (last) window, when started with <c>editStall</c>; otherwise 0.</summary>
+    /// <summary>The edit control of the (last) window, when started with <c>editStall</c> or <c>edit</c>; else 0.</summary>
     public long EditHandle { get; private set; }
+
+    /// <summary>The text a self-destroying edit recorded as received, or null if it never got one.</summary>
+    public string? ReceivedText => File.Exists(_flagFile + ".received") ? File.ReadAllText(_flagFile + ".received") : null;
+
+    public bool HasExited => _process.HasExited;
 
     /// <summary>Ends a running change-handler stall of the native EDIT, and prevents later ones.</summary>
     public void ReleaseEditStall() => File.WriteAllText(_flagFile + ".release", string.Empty);
@@ -122,8 +150,9 @@ internal sealed class OutOfProcessStallWindow : IDisposable
         TimeSpan? valueAckDelay = null,
         bool upperCaseValue = false,
         TimeSpan? callDelay = null,
-        TimeSpan? editStall = null) =>
-        new(windowCount, armed, valueAckDelay, upperCaseValue, callDelay, editStall);
+        TimeSpan? editStall = null,
+        EditFixture? edit = null) =>
+        new(windowCount, armed, valueAckDelay, upperCaseValue, callDelay, editStall, edit);
 
     /// <summary>
     /// Makes every property read of the three slow elements ("slow-element-0".."2", present when started with
@@ -153,6 +182,7 @@ internal sealed class OutOfProcessStallWindow : IDisposable
     {
         Release();
         DeleteQuietly(_flagFile + ".release");
+        DeleteQuietly(_flagFile + ".received");
         try
         {
             if (!_process.HasExited) _process.Kill(entireProcessTree: true);

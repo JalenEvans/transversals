@@ -677,6 +677,7 @@ const SEMANTIC_COMMANDS_DESCRIPTION = [
   '- {"type":"wait","locator","assertion","timeoutMs"?,"pollIntervalMs"?,"scope"?} - poll until the assertion holds; timeoutMs default 10000 (0-120000), pollIntervalMs default 100 (1-10000).',
   'ref: a reference from a snapshot/find result, or "$last" (the element from the most recent find, assert or wait in this batch; after a snapshot, its root).',
   "Errors: a ref whose window closed or that was removed from its parent fails with ELEMENT_UNAVAILABLE; a window that does not respond fails with TIMEOUT. " +
+    "ELEMENT_UNAVAILABLE from a value write can also mean the control went away during the write and the write may have applied (the message says so): check the app before writing again. " +
     "After a TIMEOUT from interact the outcome is unknown (the action may still take effect): check with find or assert before retrying. " +
     "A scoped snapshot/find whose only matching windows could not be read fails with TIMEOUT, not NOT_FOUND. " +
     "A window of a process running elevated (above the agent's integrity level) cannot be read or controlled: it is skipped like an unreadable window, " +

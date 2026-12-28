@@ -544,7 +544,7 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
         try
         {
             SetValueTolerant(
-                () => SetValueWithWriteTimeout(valuePattern, expected),
+                () => SetValueWithWriteTimeout(registered, valuePattern, expected),
                 () =>
                 {
                     // The read timeout could not be restored: a read-back would run under the write timeout, so
@@ -579,13 +579,25 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
     // Raises the process-wide transaction timeout for SetValue alone. A change applies at once to elements and
     // patterns already obtained, in both directions, and costs microseconds. The restore is in a finally, so it
     // has run before SetValueTolerant's catch body waits or reads back.
-    private void SetValueWithWriteTimeout(IUIAutomationValuePattern valuePattern, string value)
+    private void SetValueWithWriteTimeout(
+        RegisteredElement registered,
+        IUIAutomationValuePattern valuePattern,
+        string value)
     {
         IUIAutomation6 client = Client;
         try
         {
             client.TransactionTimeout = Milliseconds(WriteTransactionTimeout);
-            valuePattern.SetValue(value);
+            try
+            {
+                valuePattern.SetValue(value);
+            }
+            catch (Exception error) when (ControlWentAway(error, registered.OwnHandle, registered.Window, IsWindow))
+            {
+                // Only around SetValue: a failure before it wrote nothing.
+                throw new SemanticElementUnavailableException(
+                    "The control went away during the value write; the write may have applied.", error);
+            }
         }
         finally
         {
@@ -601,6 +613,22 @@ public sealed class WindowsUiaBackend : IScopedSemanticBackend, IRefreshableBack
                 DropClient();
             }
         }
+    }
+
+    // Whether a failed SetValue means the control went away while handling it (e.g. an app that closes an editor as
+    // soon as it has the text), rather than rejected the write. Decided by whether its window still exists, since
+    // the error varies by provider: its own window, or the top-level one if it has none. A timeout is not decided
+    // here; the read-back is. Internal for tests; must not reference UIA types.
+    internal static bool ControlWentAway(
+        Exception error,
+        IntPtr ownWindow,
+        IntPtr topWindow,
+        Func<IntPtr, bool> windowExists)
+    {
+        if (error is SemanticException || UiaErrorTranslator.IsTimeout(error)) return false;
+        if (UiaErrorTranslator.IsElementUnavailable(error)) return true;
+        IntPtr window = ownWindow != IntPtr.Zero ? ownWindow : topWindow;
+        return window != IntPtr.Zero && !windowExists(window);
     }
 
     // How long to wait for the window after a timed-out write: at most one read timeout, leaving room in what the

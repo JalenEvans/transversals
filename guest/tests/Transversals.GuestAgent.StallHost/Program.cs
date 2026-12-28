@@ -10,11 +10,13 @@ using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using Forms = System.Windows.Forms;
 
 namespace Transversals.GuestAgent.StallHost;
 
 /// <summary>
-/// Usage: StallHost.exe &lt;flagFile&gt; [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N] &lt;title&gt;...
+/// Usage: StallHost.exe &lt;flagFile&gt; [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N]
+///   [--edit-destroy=native|winforms] [--edit-readonly] &lt;title&gt;...
 /// Shows one window per title, each on its own STA thread, containing
 /// - an element (AutomationId "stalling-element") whose UI Automation name read blocks while the flag file
 ///   exists (30 s cap), and
@@ -26,6 +28,9 @@ namespace Transversals.GuestAgent.StallHost;
 /// Automation uses the system's HWND-based provider). Its change handler, on the UI thread and after the text is
 /// applied, busy-loops without pumping for N ms, once per new non-empty text, or until the file
 /// "&lt;flagFile&gt;.release" exists. "EDIT=&lt;handle&gt;" is printed before that window's "HWND=" line.
+/// With --edit-destroy=native (the same Win32 window) or winforms (a Form with a TextBox), the change handler writes
+/// the text it received to "&lt;flagFile&gt;.received" and then destroys the edit control; the window stays open.
+/// With --edit-readonly the native EDIT is read-only. Both print "EDIT=&lt;handle&gt;" as above.
 /// Prints "HWND=&lt;handle&gt;" per window once it has rendered. Exits by itself after two minutes.
 /// </summary>
 internal static class Program
@@ -37,7 +42,7 @@ internal static class Program
         string[] titles = args.Skip(1).Where(argument => !argument.StartsWith("--", StringComparison.Ordinal)).ToArray();
         if (args.Length < 2 || titles.Length == 0)
         {
-            Console.Error.WriteLine("usage: StallHost <flagFile> [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N] <title>...");
+            Console.Error.WriteLine("usage: StallHost <flagFile> [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N] [--edit-destroy=native|winforms] [--edit-readonly] <title>...");
             return 1;
         }
 
@@ -52,11 +57,15 @@ internal static class Program
         TimeSpan editStall = TimeSpan.FromMilliseconds(int.Parse(
             Option(args, "--edit-stall-ms=") ?? "0",
             CultureInfo.InvariantCulture));
+        string? destroy = Option(args, "--edit-destroy=");
+        bool readOnly = args.Contains("--edit-readonly");
         foreach (string title in titles)
         {
             Thread thread = new(() =>
             {
-                if (editStall > TimeSpan.Zero) RunNativeEditWindow(title, flagFile + ".release", editStall);
+                if (destroy == "winforms") RunFormsEditWindow(title, flagFile + ".received");
+                else if (editStall > TimeSpan.Zero || destroy == "native" || readOnly)
+                    RunNativeEditWindow(title, flagFile, editStall, destroy == "native", readOnly);
                 else RunWindow(title, flagFile, ackDelay, upperCase, callDelay);
             })
             {
@@ -117,13 +126,16 @@ internal static class Program
         Dispatcher.Run();
     }
 
-    private static void RunNativeEditWindow(string title, string releaseFile, TimeSpan stall)
+    private static void RunNativeEditWindow(
+        string title, string flagFile, TimeSpan stall, bool destroyOnChange, bool readOnly)
     {
+        string releaseFile = flagFile + ".release";
         const int WsOverlappedWindow = 0x00CF0000;
         const int WsVisible = 0x10000000;
         const uint WsChild = 0x40000000;
         const uint WsBorder = 0x00800000;
         const uint EsAutoHScroll = 0x0080;
+        const uint EsReadOnly = 0x0800;
         const int WmCommand = 0x0111;
         const int EnChange = 0x0300;
 
@@ -149,13 +161,22 @@ internal static class Program
             if (text.Length == 0 || text.ToString() == stalledFor) return IntPtr.Zero;
             stalledFor = text.ToString();
 
+            // The application has the text; then the control goes away, inside its own change notification.
+            if (destroyOnChange)
+            {
+                File.WriteAllText(flagFile + ".received", stalledFor);
+                DestroyWindow(edit);
+                return IntPtr.Zero;
+            }
+
             Stopwatch clock = Stopwatch.StartNew();
             while (clock.Elapsed < stall && !File.Exists(releaseFile))
                 BusySpin(TimeSpan.FromMilliseconds(50));
             return IntPtr.Zero;
         });
         edit = CreateWindowExW(
-            0, "EDIT", string.Empty, WsChild | WsVisible | WsBorder | EsAutoHScroll, 20, 20, 240, 24,
+            0, "EDIT", string.Empty, WsChild | WsVisible | WsBorder | EsAutoHScroll | (readOnly ? EsReadOnly : 0),
+            20, 20, 240, 24,
             source.Handle, new IntPtr(1001), IntPtr.Zero, IntPtr.Zero);
         if (edit == IntPtr.Zero)
             throw new InvalidOperationException($"CreateWindowEx failed for the EDIT: {Marshal.GetLastWin32Error()}.");
@@ -173,6 +194,48 @@ internal static class Program
         Dispatcher.Run();
         GC.KeepAlive(source);
     }
+
+    // The shape of the reported application: a TextBox that disposes itself in its own TextChanged handler.
+    private static void RunFormsEditWindow(string title, string receivedFile)
+    {
+        Forms.Form form = new()
+        {
+            Text = title,
+            Width = 360,
+            Height = 240,
+            StartPosition = Forms.FormStartPosition.Manual,
+            Left = 0,
+            Top = 0,
+        };
+        Forms.TextBox box = new() { Name = "destroying-edit", Left = 20, Top = 20, Width = 240 };
+        form.Controls.Add(box);
+        box.TextChanged += (_, _) =>
+        {
+            void Receive()
+            {
+                if (box.IsDisposed || box.Text.Length == 0) return;
+                File.WriteAllText(receivedFile, box.Text);
+                box.Dispose();
+            }
+
+            // A UI Automation write can raise the event off the UI thread.
+            if (box.InvokeRequired) box.Invoke(Receive);
+            else Receive();
+        };
+        form.Shown += (_, _) =>
+        {
+            lock (OutputLock)
+            {
+                Console.Out.WriteLine($"EDIT={box.Handle.ToInt64()}");
+                Console.Out.WriteLine($"HWND={form.Handle.ToInt64()}");
+                Console.Out.Flush();
+            }
+        };
+        Forms.Application.Run(form);
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyWindow(IntPtr window);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateWindowExW(
