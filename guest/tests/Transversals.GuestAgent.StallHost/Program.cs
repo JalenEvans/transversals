@@ -16,7 +16,7 @@ namespace Transversals.GuestAgent.StallHost;
 
 /// <summary>
 /// Usage: StallHost.exe &lt;flagFile&gt; [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N]
-///   [--edit-destroy=native|winforms] [--edit-readonly] &lt;title&gt;...
+///   [--edit-destroy=native|winforms] [--edit-readonly] [--edit-throw=destroys|survives] &lt;title&gt;...
 /// Shows one window per title, each on its own STA thread, containing
 /// - an element (AutomationId "stalling-element") whose UI Automation name read blocks while the flag file
 ///   exists (30 s cap), and
@@ -31,6 +31,7 @@ namespace Transversals.GuestAgent.StallHost;
 /// With --edit-destroy=native (the same Win32 window) or winforms (a Form with a TextBox), the change handler writes
 /// the text it received to "&lt;flagFile&gt;.received" and then destroys the edit control; the window stays open.
 /// With --edit-readonly the native EDIT is read-only. Both print "EDIT=&lt;handle&gt;" as above.
+/// With --edit-throw=destroys|survives each window is a <see cref="ThrowingValueWindow"/>.
 /// Prints "HWND=&lt;handle&gt;" per window once it has rendered. Exits by itself after two minutes.
 /// </summary>
 internal static class Program
@@ -42,7 +43,7 @@ internal static class Program
         string[] titles = args.Skip(1).Where(argument => !argument.StartsWith("--", StringComparison.Ordinal)).ToArray();
         if (args.Length < 2 || titles.Length == 0)
         {
-            Console.Error.WriteLine("usage: StallHost <flagFile> [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N] [--edit-destroy=native|winforms] [--edit-readonly] <title>...");
+            Console.Error.WriteLine("usage: StallHost <flagFile> [--ack-delay-ms=N] [--transform=upper] [--call-delay-ms=N] [--edit-stall-ms=N] [--edit-destroy=native|winforms] [--edit-readonly] [--edit-throw=destroys|survives] <title>...");
             return 1;
         }
 
@@ -59,11 +60,14 @@ internal static class Program
             CultureInfo.InvariantCulture));
         string? destroy = Option(args, "--edit-destroy=");
         bool readOnly = args.Contains("--edit-readonly");
+        string? throwing = Option(args, "--edit-throw=");
         foreach (string title in titles)
         {
             Thread thread = new(() =>
             {
-                if (destroy == "winforms") RunFormsEditWindow(title, flagFile + ".received");
+                if (throwing is not null)
+                    ThrowingValueWindow.Run(title, flagFile + ".received", throwing == "destroys", OutputLock);
+                else if (destroy == "winforms") RunFormsEditWindow(title, flagFile + ".received");
                 else if (editStall > TimeSpan.Zero || destroy == "native" || readOnly)
                     RunNativeEditWindow(title, flagFile, editStall, destroy == "native", readOnly);
                 else RunWindow(title, flagFile, ackDelay, upperCase, callDelay);

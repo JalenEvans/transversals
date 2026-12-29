@@ -14,6 +14,12 @@ internal enum EditFixture
 
     /// <summary>A read-only native EDIT.</summary>
     ReadOnly,
+
+    /// <summary>A provider-backed edit whose SetValue records the text, destroys its window, then throws.</summary>
+    ProviderDestroysItselfAndThrows,
+
+    /// <summary>The same provider throwing with its window left standing.</summary>
+    ProviderThrows,
 }
 
 /// <summary>
@@ -61,6 +67,8 @@ internal sealed class OutOfProcessStallWindow : IDisposable
             {
                 EditFixture.NativeDestroysItself => "--edit-destroy=native",
                 EditFixture.WinFormsDestroysItself => "--edit-destroy=winforms",
+                EditFixture.ProviderDestroysItselfAndThrows => "--edit-throw=destroys",
+                EditFixture.ProviderThrows => "--edit-throw=survives",
                 _ => "--edit-readonly",
             });
         }
