@@ -32,4 +32,6 @@ jobs:
       # Builds every project in the solution (equivalent of guest:build) and runs the cross-platform tests.
       - run: dotnet test guest/Transversals.GuestAgent.sln --configuration Release
       # Windows-only UIA tests against real WPF windows; deliberately not part of the solution.
-      - run: dotnet test guest/tests/Transversals.GuestAgent.WindowsTests/Transversals.GuestAgent.WindowsTests.csproj --configuration Release
+      # Runs even if the step above failed, so one failure doesn't hide the other's results.
+      - if: ${{ !cancelled() }}
+        run: dotnet test guest/tests/Transversals.GuestAgent.WindowsTests/Transversals.GuestAgent.WindowsTests.csproj --configuration Release --blame-hang-timeout 5m
