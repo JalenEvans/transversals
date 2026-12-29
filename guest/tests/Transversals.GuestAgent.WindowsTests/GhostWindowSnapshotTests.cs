@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
 using Transversals.GuestAgent.Semantics;
 using Transversals.GuestAgent.WindowsTests.UiaHarness;
@@ -32,7 +31,7 @@ public sealed class GhostWindowSnapshotTests : IDisposable
     {
         using StaWpfWindowHost host = StaWpfWindowHost.Show(() => new UIElement[] { new Button { Content = "Healthy" } });
         long ghostHandle = host.ShowNativeWindow(GhostClass, $"{host.Title} ghost");
-        HashSet<long> rootChildHandles = await Task.Run(RawRootChildHandles);
+        HashSet<long> rootChildHandles = await Task.Run(RawUiaDesktop.ChildWindowHandles);
         Assert.Contains(ghostHandle, rootChildHandles);
         IScopedSemanticBackend backend = new WindowsUiaBackend();
 
@@ -54,7 +53,7 @@ public sealed class GhostWindowSnapshotTests : IDisposable
 
         // Premise, checked against raw UIA: the Ghost-class window is a desktop child, so only the backend's
         // rule (Ghost class name plus a DWM-owned process) can keep it out of the snapshot.
-        HashSet<long> rootChildHandles = await Task.Run(RawRootChildHandles);
+        HashSet<long> rootChildHandles = await Task.Run(RawUiaDesktop.ChildWindowHandles);
         Assert.Contains(ghostHandle, rootChildHandles);
 
         IScopedSemanticBackend backend = new WindowsUiaBackend();
@@ -86,17 +85,5 @@ public sealed class GhostWindowSnapshotTests : IDisposable
 
         Assert.True(clock.Elapsed < TimeBound, $"Snapshot took {clock.Elapsed.TotalSeconds:0.0} s.");
         Assert.Equal(SemanticErrorCodes.Timeout, error.Code);
-    }
-
-    private static HashSet<long> RawRootChildHandles()
-    {
-        HashSet<long> handles = new();
-        foreach (AutomationElement child in AutomationElement.RootElement.FindAll(
-                     TreeScope.Children, System.Windows.Automation.Condition.TrueCondition))
-        {
-            try { handles.Add(child.Current.NativeWindowHandle); }
-            catch (ElementNotAvailableException) { }
-        }
-        return handles;
     }
 }

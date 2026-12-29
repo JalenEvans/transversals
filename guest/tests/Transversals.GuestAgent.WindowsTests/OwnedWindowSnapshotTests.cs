@@ -1,5 +1,4 @@
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
 using Transversals.GuestAgent.Semantics;
 using Transversals.GuestAgent.WindowsTests.UiaHarness;
@@ -20,7 +19,7 @@ public sealed class OwnedWindowSnapshotTests
 
         // Premise of the construction, checked against raw UIA: the native owner is not a desktop
         // child, but the window it owns is. If this fails the harness shape is wrong, not the backend.
-        HashSet<long> rootChildHandles = await Task.Run(RawRootChildHandles);
+        HashSet<long> rootChildHandles = await Task.Run(RawUiaDesktop.ChildWindowHandles);
         Assert.NotEqual(0, host.NativeOwnerHandle);
         Assert.DoesNotContain(host.NativeOwnerHandle, rootChildHandles);
         Assert.Contains(ownedHandle, rootChildHandles);
@@ -62,16 +61,5 @@ public sealed class OwnedWindowSnapshotTests
 
         SemanticNode window = Assert.Single(root.Children);
         Assert.Equal(ownedHandle, window.WindowHandle);
-    }
-
-    private static HashSet<long> RawRootChildHandles()
-    {
-        HashSet<long> handles = new();
-        foreach (AutomationElement child in AutomationElement.RootElement.FindAll(TreeScope.Children, System.Windows.Automation.Condition.TrueCondition))
-        {
-            try { handles.Add(child.Current.NativeWindowHandle); }
-            catch (ElementNotAvailableException) { }
-        }
-        return handles;
     }
 }

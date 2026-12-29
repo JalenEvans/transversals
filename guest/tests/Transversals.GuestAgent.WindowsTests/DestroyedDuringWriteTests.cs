@@ -11,54 +11,40 @@ public sealed class DestroyedDuringWriteTests
 {
     private const string Written = "abc";
 
-    // Strict: this is the case that proves the failure is reported as it should be. An attempt that ends in success
-    // never reaches that failure, so it is repeated with a fresh fixture; any other wrong outcome fails at once, and so
-    // does never seeing the failure.
     [Fact]
-    public async Task T83_a_textbox_that_disposes_itself_while_handling_a_value_write_is_element_unavailable()
-    {
-        const int Attempts = 5;
+    public Task T83_a_textbox_that_disposes_itself_while_handling_a_value_write_is_element_unavailable() =>
+        AssertElementUnavailableAsync(EditFixture.WinFormsDestroysItself);
 
-        for (int attempt = 1; attempt <= Attempts; attempt++)
-        {
-            if (await WriteToSelfDestroyingControlAsync(EditFixture.WinFormsDestroysItself, attempt)) return;
-        }
-
-        Assert.Fail(
-            $"The fixture never reproduced the condition: all {Attempts} writes succeeded, so the failure of a write " +
-            "to a control that goes away was not exercised.");
-    }
-
-    // This case alone does not prove the failure is handled: Windows can report success for the native EDIT depending
-    // on what ran earlier in the test process (why is not known), and success passes here, since the application did
-    // receive the text. What it pins is that a failure, when there is one, is never anything but ELEMENT_UNAVAILABLE.
+    // This one depends on the process: once the managed UI Automation client has been used in it, which loads
+    // UIAutomationClientSideProviders, SetValue reports success here instead of failing (likely because the managed
+    // EDIT provider replaces the native one). The agent never uses that client; no test may either.
     [Fact]
-    public async Task T92_a_native_edit_that_destroys_itself_during_a_value_write_succeeds_or_is_element_unavailable()
-    {
-        await WriteToSelfDestroyingControlAsync(EditFixture.NativeDestroysItself, attempt: 1);
-    }
+    public Task T92_a_native_edit_that_destroys_itself_while_handling_a_value_write_is_element_unavailable() =>
+        AssertElementUnavailableAsync(EditFixture.NativeDestroysItself);
 
-    // True if the write failed as it should; false if it succeeded.
-    private static async Task<bool> WriteToSelfDestroyingControlAsync(EditFixture fixture, int attempt)
+    private static async Task AssertElementUnavailableAsync(EditFixture fixture)
     {
+        Assert.False(
+            AppDomain.CurrentDomain.GetAssemblies()
+                .Any(assembly => assembly.GetName().Name == "UIAutomationClientSideProviders"),
+            "Premise: UIAutomationClientSideProviders is loaded, so something in this test process used the managed " +
+            "UI Automation client (see ManagedUiaClientTests).");
+
         using OutOfProcessStallWindow provider = OutOfProcessStallWindow.Start(edit: fixture);
         using WindowsUiaBackend backend = new();
         SemanticNode edit = await FindEditAsync(backend, provider);
 
         Exception? error = await Record.ExceptionAsync(() => WriteAsync(backend, edit));
 
-        string outcome = $"Attempt {attempt}. {Describe(error, provider)}";
+        string outcome = Describe(error, provider);
         Assert.True(provider.ReceivedText == Written, "Premise: the application did not receive the text. " + outcome);
         Assert.True(!IsWindow(new IntPtr(provider.EditHandle)), "Premise: the control still exists. " + outcome);
         Assert.True(IsWindow(new IntPtr(provider.WindowHandle)), "Premise: the parent window is gone. " + outcome);
 
-        if (error is null) return false;
-
         Assert.True(error is SemanticElementUnavailableException, outcome);
-        Assert.True(((SemanticException)error).Code == SemanticErrorCodes.ElementUnavailable, outcome);
+        Assert.True(((SemanticException)error!).Code == SemanticErrorCodes.ElementUnavailable, outcome);
         Assert.True(error.Message.Contains("may have applied", StringComparison.OrdinalIgnoreCase), outcome);
         Assert.True(error.InnerException is not null, "The original error was not kept. " + outcome);
-        return true;
     }
 
     // Guard: the control rejects the write and is still there.
