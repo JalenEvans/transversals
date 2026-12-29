@@ -20,6 +20,19 @@ public sealed class SemanticNode
     public List<string> Capabilities { get; set; } = [];
     public List<SemanticNode> Children { get; set; } = [];
     public SemanticTruncation? Truncation { get; set; }
+
+    /// <summary>UIA reports the element as a password field: its content must never leave the guest. Not serialized.</summary>
+    [JsonIgnore]
+    internal bool IsPassword { get; set; }
+
+    // Copies every field; Capabilities and Children get new lists holding the same items.
+    internal SemanticNode ShallowCopy()
+    {
+        SemanticNode copy = (SemanticNode)MemberwiseClone();
+        copy.Capabilities = [.. Capabilities];
+        copy.Children = [.. Children];
+        return copy;
+    }
 }
 
 public sealed class SemanticTruncation
@@ -83,6 +96,13 @@ public interface IScopedSemanticBackend : ISemanticBackend
     Task<SemanticNode> SnapshotAsync(SemanticScope scope, CancellationToken cancellationToken);
 }
 
+// A backend that can re-read one element from the current snapshot live, without walking its children or
+// issuing a new id.
+public interface IRefreshableBackend : ISemanticBackend
+{
+    Task<SemanticNode> ReadAsync(string backendId, CancellationToken cancellationToken);
+}
+
 public interface ISemanticClock
 {
     DateTimeOffset UtcNow { get; }
@@ -108,7 +128,9 @@ public static class SemanticErrorCodes
     public const string InvalidRequest = "INVALID_REQUEST";
     public const string ElementUnavailable = "ELEMENT_UNAVAILABLE";
     public const string AccessDenied = "ACCESS_DENIED";
+    public const string Timeout = "TIMEOUT";
     public const string BackendFailure = "BACKEND_FAILURE";
+    public const string ElevatedTarget = "ELEVATED_TARGET";
 }
 
 public class SemanticException : Exception
@@ -117,6 +139,9 @@ public class SemanticException : Exception
         : base(message, innerException) => Code = code;
 
     public string Code { get; }
+
+    /// <summary>Structured details, serialized as error.details (camelCase; null members omitted). Null: none.</summary>
+    public object? Details { get; protected init; }
 }
 
 public sealed record SemanticCandidateSummary(
@@ -144,7 +169,11 @@ public sealed class SemanticAmbiguousException : SemanticException
     public SemanticAmbiguousException(
         IReadOnlyList<SemanticCandidateSummary> candidates,
         string message = "The semantic locator matched more than one element.")
-        : base(SemanticErrorCodes.AmbiguousMatch, message) => Candidates = candidates;
+        : base(SemanticErrorCodes.AmbiguousMatch, message)
+    {
+        Candidates = candidates;
+        Details = new { candidates };
+    }
 
     public IReadOnlyList<SemanticCandidateSummary> Candidates { get; }
 }
@@ -185,6 +214,26 @@ public sealed class SemanticElementUnavailableException : SemanticException
         : base(SemanticErrorCodes.ElementUnavailable, message, innerException) { }
 }
 
+// A UI Automation call timed out (TIMEOUT). Distinct from SemanticTimeoutException (ASSERTION_TIMEOUT).
+public sealed class SemanticOperationTimeoutException : SemanticException
+{
+    public SemanticOperationTimeoutException(string message, Exception? innerException = null)
+        : base(SemanticErrorCodes.Timeout, message, innerException) { }
+
+    public SemanticOperationTimeoutException(string message, object? details, Exception? innerException)
+        : base(SemanticErrorCodes.Timeout, message, innerException) => Details = details;
+}
+
+// Every window that could match the scope was skipped as unreadable (hung or failing), so no match could
+// be confirmed (TIMEOUT). Unlike NOT_FOUND, a matching window may exist; waits treat it as "not met yet".
+public sealed class SemanticWindowUnreadableException : SemanticException
+{
+    public SemanticWindowUnreadableException(
+        string message = "No readable window matched the requested scope; some windows could not be read.",
+        Exception? innerException = null)
+        : base(SemanticErrorCodes.Timeout, message, innerException) { }
+}
+
 public sealed class SemanticAccessException : SemanticException
 {
     public SemanticAccessException(string message, Exception? innerException = null)
@@ -195,4 +244,16 @@ public sealed class SemanticBackendException : SemanticException
 {
     public SemanticBackendException(string message, Exception? innerException = null)
         : base(SemanticErrorCodes.BackendFailure, message, innerException) { }
+}
+
+// The target runs at a higher integrity level than the agent (e.g. elevated), so Windows blocks reading or
+// driving it (ELEVATED_TARGET). Not retryable: waiting does not change it.
+public sealed class SemanticElevatedTargetException : SemanticException
+{
+    /// <summary>For one target window (window_input, live reads and actions).</summary>
+    public const string WindowMessage =
+        "The target window belongs to a process running at a higher integrity level (elevated); the agent cannot read or control it.";
+
+    public SemanticElevatedTargetException(string message, Exception? innerException = null)
+        : base(SemanticErrorCodes.ElevatedTarget, message, innerException) { }
 }

@@ -9,6 +9,7 @@ export class AgentFailure extends Error {
   constructor(
     readonly code: string,
     message: string,
+    readonly details?: unknown,
   ) {
     super(message);
   }
@@ -179,6 +180,7 @@ export function createFakeGuestAgent(options: {
                     code: failure.code,
                     message: failure.message,
                     commandIndex: index,
+                    ...(failure.details === undefined ? {} : { details: failure.details }),
                   },
                 })}\n`,
               );

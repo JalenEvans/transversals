@@ -14,4 +14,7 @@ public interface IWindowMessenger
 
     /// <summary>x/y null =&gt; BM_CLICK; otherwise client-coordinate button messages.</summary>
     void Click(long handle, int? x, int? y, MouseButton button, bool isDouble);
+
+    /// <summary>Whether the window's process runs at a higher integrity level than this agent.</summary>
+    bool IsElevatedTarget(long handle);
 }

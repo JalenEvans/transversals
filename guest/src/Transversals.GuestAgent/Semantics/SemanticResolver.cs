@@ -95,7 +95,7 @@ public sealed class SemanticResolver
         entry.Node.Reference,
         entry.Node.Role,
         entry.Node.Name,
-        entry.Node.Text,
+        entry.Node.IsPassword ? null : entry.Node.Text, // never a password field's content
         entry.Node.AutomationId,
         entry.TopLevel?.ProcessId,
         entry.TopLevel?.WindowHandle);

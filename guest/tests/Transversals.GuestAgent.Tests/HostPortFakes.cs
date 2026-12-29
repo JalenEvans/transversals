@@ -104,6 +104,9 @@ internal sealed class FakeWindowMessenger : IWindowMessenger
         ["ctrl", "shift", "alt", "win", "enter", "tab", "esc", "a", "c", "s", "v", "f4"];
 
     public bool WindowExists { get; set; } = true;
+
+    /// <summary>Handles whose process runs at a higher integrity level than the agent.</summary>
+    public HashSet<long> ElevatedHandles { get; } = [];
     public List<long> ExistsQueries { get; } = [];
     public List<(long Handle, string Text)> SetTexts { get; } = [];
     public List<(long Handle, string Text)> TypedTexts { get; } = [];
@@ -120,14 +123,34 @@ internal sealed class FakeWindowMessenger : IWindowMessenger
 
     public bool IsKnownKey(string key) => KnownKeys.Contains(key);
 
-    public void SetText(long handle, string text) => SetTexts.Add((handle, text));
+    public bool IsElevatedTarget(long handle) => ElevatedHandles.Contains(handle);
 
-    public void TypeText(long handle, string text) => TypedTexts.Add((handle, text));
+    /// <summary>When set, SetText, TypeText, SendChord, and Click throw it instead of recording the call.</summary>
+    public Exception? Failure { get; set; }
 
-    public void SendChord(long handle, IReadOnlyList<string> keys) => Chords.Add((handle, keys.ToArray()));
+    public void SetText(long handle, string text)
+    {
+        if (Failure is not null) throw Failure;
+        SetTexts.Add((handle, text));
+    }
 
-    public void Click(long handle, int? x, int? y, MouseButton button, bool isDouble) =>
+    public void TypeText(long handle, string text)
+    {
+        if (Failure is not null) throw Failure;
+        TypedTexts.Add((handle, text));
+    }
+
+    public void SendChord(long handle, IReadOnlyList<string> keys)
+    {
+        if (Failure is not null) throw Failure;
+        Chords.Add((handle, keys.ToArray()));
+    }
+
+    public void Click(long handle, int? x, int? y, MouseButton button, bool isDouble)
+    {
+        if (Failure is not null) throw Failure;
         Clicks.Add((handle, x, y, button, isDouble));
+    }
 }
 
 internal sealed class StubSemanticBackend(SemanticNode root) : ISemanticBackend
@@ -172,14 +195,15 @@ internal sealed class HostHarness
     public HostHarness(int? responseByteBudget = null, bool withPorts = true)
     {
         Backend = new StubSemanticBackend(CreateRoot());
-        SemanticSession session = new(Backend, new StubSemanticClock());
+        StubSemanticClock clock = new();
+        SemanticSession session = new(Backend, clock);
         GuestHostPorts ports = new(Info, Process, Screen, Input, Windows, WindowCapture, WindowMessenger);
         Handler = (withPorts, responseByteBudget) switch
         {
-            (true, int budget) => new NdjsonProtocolHandler(session, ports, budget),
-            (true, null) => new NdjsonProtocolHandler(session, ports),
-            (false, int budget) => new NdjsonProtocolHandler(session, budget),
-            (false, null) => new NdjsonProtocolHandler(session),
+            (true, int budget) => new NdjsonProtocolHandler(session, ports, budget) { Clock = clock },
+            (true, null) => new NdjsonProtocolHandler(session, ports) { Clock = clock },
+            (false, int budget) => new NdjsonProtocolHandler(session, budget) { Clock = clock },
+            (false, null) => new NdjsonProtocolHandler(session) { Clock = clock },
         };
     }
 

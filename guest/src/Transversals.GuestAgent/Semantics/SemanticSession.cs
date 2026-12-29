@@ -30,6 +30,38 @@ public sealed class SemanticSession
         CancellationToken cancellationToken)
     {
         SemanticNode root = await RefreshAsync(scope, cancellationToken).ConfigureAwait(false);
+        if (root.Truncation?.Reasons.Contains("elementError") != true) return _resolver.Resolve(root, locator);
+
+        // The snapshot skipped elements it could not read, so a match (or its absence) is only as complete
+        // as that snapshot: say so on the result.
+        SemanticNode match;
+        try
+        {
+            match = _resolver.Resolve(root, locator);
+        }
+        catch (SemanticNotFoundException error)
+        {
+            throw new SemanticNotFoundException($"{error.Message.TrimEnd('.')}; some elements could not be read.");
+        }
+
+        return WithTruncation(match, root.Truncation);
+    }
+
+    // Shallow copy carrying the snapshot's truncation; the node behind the reference stays unchanged.
+    private static SemanticNode WithTruncation(SemanticNode source, SemanticTruncation truncation)
+    {
+        SemanticNode copy = source.ShallowCopy();
+        copy.Truncation = truncation;
+        return copy;
+    }
+
+    // assert/wait by locator resolve against a fresh snapshot without the find-only truncation warning.
+    private async Task<SemanticNode> ResolveFreshAsync(
+        SemanticLocator locator,
+        SemanticScope? scope,
+        CancellationToken cancellationToken)
+    {
+        SemanticNode root = await RefreshAsync(scope, cancellationToken).ConfigureAwait(false);
         return _resolver.Resolve(root, locator);
     }
 
@@ -63,7 +95,7 @@ public sealed class SemanticSession
         SemanticScope? scope,
         CancellationToken cancellationToken)
     {
-        SemanticNode node = await FindAsync(locator, scope, cancellationToken).ConfigureAwait(false);
+        SemanticNode node = await ResolveFreshAsync(locator, scope, cancellationToken).ConfigureAwait(false);
         if (!AssertionPasses(node, assertion))
         {
             throw new SemanticAssertionException(
@@ -73,19 +105,30 @@ public sealed class SemanticSession
         return node;
     }
 
-    public Task<SemanticNode> AssertAsync(
+    public async Task<SemanticNode> AssertAsync(
         string reference,
         SemanticAssertion assertion,
         CancellationToken cancellationToken)
     {
-        SemanticNode node = ResolveReference(reference).Node;
+        CurrentElement current = ResolveReference(reference);
+        SemanticNode node = current.Node;
+        if (_backend is IRefreshableBackend refreshable)
+        {
+            // Check the element as it is now (e.g. after a write earlier in the batch), not the snapshot clone.
+            // The live node keeps the original reference and id; the stored entry is left as is.
+            SemanticNode live = await refreshable.ReadAsync(current.BackendId, cancellationToken).ConfigureAwait(false);
+            node = Redacted(live.ShallowCopy());
+            node.Id = current.Node.Id;
+            node.Reference = reference;
+        }
+
         if (!AssertionPasses(node, assertion))
         {
             throw new SemanticAssertionException(
                 $"Assertion on '{assertion.Property}' failed for element '{reference}'.");
         }
 
-        return Task.FromResult(node);
+        return node;
     }
 
     public Task<SemanticNode> WaitForAsync(
@@ -107,21 +150,43 @@ public sealed class SemanticSession
         if (timeout < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
         if (pollInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(pollInterval));
 
-        DateTimeOffset deadline = _clock.UtcNow + timeout;
+        // The request's deadline caps the wait; if it is the binding limit, running out is the request's TIMEOUT.
+        (TimeSpan limit, bool requestBound) = RequestDeadline.Cap(SemanticRequestScope.Current, timeout);
+        DateTimeOffset deadline = _clock.UtcNow + limit;
+        // The asserted property's value from the most recent poll that read the target (null for a password field).
+        string? lastObserved = null;
+        bool lastPollUnreadable = false;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                SemanticNode node = await FindAsync(locator, scope, cancellationToken).ConfigureAwait(false);
-                if (AssertionPasses(node, assertion)) return node;
+                SemanticNode node = await ResolveFreshAsync(locator, scope, cancellationToken).ConfigureAwait(false);
+                lastPollUnreadable = false;
+                string? value = AssertedValue(node, assertion);
+                lastObserved = node.IsPassword ? null : value;
+                if (AssertionPasses(value, assertion)) return node;
             }
             catch (SemanticNotFoundException)
             {
                 // Absence is an unmet condition while polling.
+                lastPollUnreadable = false;
+            }
+            catch (SemanticWindowUnreadableException)
+            {
+                // A matching window that is unreadable right now may recover: keep polling. Other operation
+                // timeouts (and ELEVATED_TARGET) still fail the wait at once.
+                lastPollUnreadable = true;
             }
 
-            if (_clock.UtcNow >= deadline) throw new SemanticTimeoutException();
+            if (_clock.UtcNow >= deadline)
+            {
+                // The last poll could not look at the target, so the condition was not seen to fail: TIMEOUT with
+                // what was last seen, not ASSERTION_TIMEOUT.
+                if (requestBound) throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage);
+                if (lastPollUnreadable) throw TargetUnresponsive(lastObserved);
+                throw new SemanticTimeoutException();
+            }
 
             TimeSpan remaining = deadline - _clock.UtcNow;
             await _clock.DelayAsync(
@@ -166,7 +231,9 @@ public sealed class SemanticSession
             Text = source.Text,
             Capabilities = [.. source.Capabilities],
             Truncation = source.Truncation,
+            IsPassword = source.IsPassword,
         };
+        Redacted(clone);
         _references[reference] = new CurrentElement(_generation, backendId, clone);
         foreach (SemanticNode child in source.Children)
         {
@@ -197,7 +264,42 @@ public sealed class SemanticSession
         _ => kind.Trim(),
     };
 
-    private static bool AssertionPasses(SemanticNode node, SemanticAssertion assertion)
+    // Every node a result can come from passes through here (the snapshot clone and the live read), so a password
+    // field's content cannot leave the guest even if a backend hands it over: Value and Text are removed, Name (its
+    // label) is kept. Locators and assertions then see those properties as absent.
+    private static SemanticNode Redacted(SemanticNode node)
+    {
+        if (node.IsPassword)
+        {
+            node.Value = null;
+            node.Text = null;
+        }
+
+        return node;
+    }
+
+    // Longest lastObserved reported, in UTF-16 code units (a prefix, never splitting a surrogate pair).
+    private const int LastObservedCap = 1024;
+
+    private static SemanticOperationTimeoutException TargetUnresponsive(string? lastObserved)
+    {
+        if (lastObserved is { Length: > LastObservedCap })
+        {
+            int length = char.IsHighSurrogate(lastObserved[LastObservedCap - 1]) ? LastObservedCap - 1 : LastObservedCap;
+            lastObserved = lastObserved[..length];
+        }
+
+        return new SemanticOperationTimeoutException(
+            "The wait timed out while the target could not be read (it may not be responding), so the condition could not be checked.",
+            new { reason = "wait_target_unresponsive", lastObserved },
+            innerException: null);
+    }
+
+    private static bool AssertionPasses(SemanticNode node, SemanticAssertion assertion) =>
+        AssertionPasses(AssertedValue(node, assertion), assertion);
+
+    // The asserted property's value as compared (lists comma-joined).
+    private static string? AssertedValue(SemanticNode node, SemanticAssertion assertion)
     {
         ArgumentNullException.ThrowIfNull(assertion);
         System.Reflection.PropertyInfo? property = typeof(SemanticNode).GetProperties()
@@ -212,7 +314,11 @@ public sealed class SemanticSession
             IEnumerable<string> values => string.Join(",", values),
             _ => raw.ToString(),
         };
+        return value;
+    }
 
+    private static bool AssertionPasses(string? value, SemanticAssertion assertion)
+    {
         if (assertion.Exists is bool exists && exists != !string.IsNullOrEmpty(value)) return false;
         if (assertion.Equals is not null && !string.Equals(value, assertion.Equals, StringComparison.OrdinalIgnoreCase)) return false;
         if (assertion.NotEquals is not null && string.Equals(value, assertion.NotEquals, StringComparison.OrdinalIgnoreCase)) return false;

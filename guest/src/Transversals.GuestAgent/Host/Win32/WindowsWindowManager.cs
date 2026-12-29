@@ -68,9 +68,6 @@ public sealed class WindowsWindowManager : IWindowManager
         return copied <= 0 ? string.Empty : new string(buffer, 0, copied);
     }
 
-    private static bool IsCloaked(IntPtr hwnd) =>
-        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
-
     private static string ResolveProcessName(uint processId)
     {
         try

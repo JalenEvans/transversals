@@ -29,7 +29,9 @@ const GUEST_ERROR_CODES = new Set([
   "INVALID_REQUEST",
   "ELEMENT_UNAVAILABLE",
   "ACCESS_DENIED",
+  "TIMEOUT",
   "BACKEND_FAILURE",
+  "ELEVATED_TARGET",
 ]);
 
 export type SemanticLocator = {
@@ -74,7 +76,7 @@ export type SemanticCandidateSummary = {
 
 export type SemanticSnapshotTruncation = {
   truncated: true;
-  reasons: Array<"maxNodes" | "maxDepth" | "utf8ByteBudget">;
+  reasons: Array<"maxNodes" | "maxDepth" | "utf8ByteBudget" | "elementError">;
   byteBudget?: number;
   includedNodes: number;
   omittedNodesAtLeast: number;
@@ -100,9 +102,40 @@ export type SemanticNode = {
   truncation?: SemanticSnapshotTruncation;
 };
 
-export type SemanticErrorDetails = {
+export type SemanticAmbiguousDetails = {
   candidates: SemanticCandidateSummary[];
 };
+
+/** TIMEOUT from a wait whose last poll could not read the target (the condition was never checked then). */
+export type SemanticWaitTargetUnresponsiveDetails = {
+  reason: "wait_target_unresponsive";
+  /** The asserted property's value from the last poll that could read it; absent if none did (or a password). */
+  lastObserved?: string;
+};
+
+/** TIMEOUT from window_input type: the target stopped responding; charactersQueued were posted before that. */
+export type SemanticInputTargetUnresponsiveDetails = {
+  reason: "input_target_unresponsive";
+  charactersQueued: number;
+};
+
+/**
+ * TIMEOUT because the request ran out of time before the host's limit: `completed` commands finished,
+ * `inProgress` is the index of the one cut short (null if none was), and `notStarted` were never started.
+ */
+export type SemanticRequestDeadlineDetails = {
+  reason: "request_deadline";
+  completed: number;
+  inProgress: number | null;
+  notStarted: number;
+};
+
+/** Structured error details; each code accepts only its own shapes (see parseGuestErrorDetails). */
+export type SemanticErrorDetails =
+  | SemanticAmbiguousDetails
+  | SemanticWaitTargetUnresponsiveDetails
+  | SemanticInputTargetUnresponsiveDetails
+  | SemanticRequestDeadlineDetails;
 
 export type SemanticScrollDirection =
   | "up"
@@ -630,16 +663,60 @@ function safeGuestMessage(message: string): string {
   return normalized.slice(0, 1_024) || "Semantic agent operation failed";
 }
 
+// Strict, per code: unknown keys, wrong types, an unknown reason, or details on a code that defines none are all
+// malformed (undefined), which the caller treats as a protocol failure. TIMEOUT details are dispatched by reason,
+// so later reasons (and their extra keys) add a case here.
 function parseGuestErrorDetails(
   code: string,
   value: unknown,
 ): SemanticErrorDetails | undefined {
-  if (value === undefined) return undefined;
-  if (code !== "AMBIGUOUS_MATCH" || !isRecord(value)) return undefined;
+  if (value === undefined || !isRecord(value)) return undefined;
+  switch (code) {
+    case "AMBIGUOUS_MATCH":
+      return parseAmbiguousDetails(value);
+    case "TIMEOUT":
+      return parseTimeoutDetails(value);
+    default:
+      return undefined;
+  }
+}
+
+function parseTimeoutDetails(value: Record<string, unknown>): SemanticErrorDetails | undefined {
+  switch (value.reason) {
+    case "wait_target_unresponsive":
+      if (!hasOnlyKeys(value, ["reason", "lastObserved"])) return undefined;
+      if (value.lastObserved !== undefined && typeof value.lastObserved !== "string") return undefined;
+      return {
+        reason: "wait_target_unresponsive",
+        ...(value.lastObserved === undefined ? {} : { lastObserved: value.lastObserved }),
+      };
+    case "input_target_unresponsive":
+      if (!hasOnlyKeys(value, ["reason", "charactersQueued"])) return undefined;
+      if (!Number.isSafeInteger(value.charactersQueued) || (value.charactersQueued as number) < 0) return undefined;
+      return { reason: "input_target_unresponsive", charactersQueued: value.charactersQueued as number };
+    case "request_deadline":
+      if (!hasOnlyKeys(value, ["reason", "completed", "inProgress", "notStarted"])) return undefined;
+      if (!isCount(value.completed) || !isCount(value.notStarted)) return undefined;
+      if (value.inProgress !== null && !isCount(value.inProgress)) return undefined;
+      return {
+        reason: "request_deadline",
+        completed: value.completed,
+        inProgress: value.inProgress,
+        notStarted: value.notStarted,
+      };
+    default:
+      return undefined;
+  }
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function parseAmbiguousDetails(value: Record<string, unknown>): SemanticAmbiguousDetails | undefined {
   if (!hasOnlyKeys(value, ["candidates"]) ||
       !Array.isArray(value.candidates) || value.candidates.length < 1 ||
       value.candidates.length > MAX_AMBIGUOUS_CANDIDATES) return undefined;
-
   const candidates: SemanticCandidateSummary[] = [];
   for (const valueCandidate of value.candidates) {
     if (!isRecord(valueCandidate) || typeof valueCandidate.role !== "string" ||

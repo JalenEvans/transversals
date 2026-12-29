@@ -20,6 +20,7 @@
     "test": "vitest run --passWithNoTests",
     "guest:build": "dotnet build guest/Transversals.GuestAgent.sln --configuration Release",
     "guest:test": "dotnet test guest/Transversals.GuestAgent.sln --configuration Release",
+    "guest:test:windows": "dotnet test guest/tests/Transversals.GuestAgent.WindowsTests/Transversals.GuestAgent.WindowsTests.csproj --configuration Release",
     "guest:publish": "node -e \"require('node:fs').rmSync('dist/guest/win-arm64', { recursive: true, force: true })\" && dotnet clean guest/src/Transversals.GuestAgent/Transversals.GuestAgent.csproj --configuration Release --runtime win-arm64 && dotnet publish guest/src/Transversals.GuestAgent/Transversals.GuestAgent.csproj --configuration Release --runtime win-arm64 --self-contained true --output dist/guest/win-arm64",
     "verify": "npm test && npm run typecheck && npm run build && npm run guest:test && npm run guest:build",
     "start": "tsx src/index.ts",

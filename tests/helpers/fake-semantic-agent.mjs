@@ -6,6 +6,17 @@ const input = createInterface({ input: process.stdin });
 input.on("line", (line) => {
   const request = JSON.parse(line);
 
+  // "error-details:<CODE>:<json>" answers with that code and those details verbatim.
+  if (mode.startsWith("error-details:")) {
+    const [, code, ...rest] = mode.split(":");
+    process.stdout.write(`${JSON.stringify({
+      id: request.id,
+      status: "error",
+      error: { code, message: "failed", commandIndex: 0, details: JSON.parse(rest.join(":")) },
+    })}\n`);
+    return;
+  }
+
   if (mode === "malformed-details") {
     process.stdout.write(`${JSON.stringify({
       id: request.id,

@@ -265,6 +265,69 @@ public sealed class SemanticSessionTests
         Assert.Equal(DateTimeOffset.UnixEpoch.AddSeconds(5), clock.Now);
     }
 
+    // T1: a scoped window that is unreadable right now may be readable on the next poll.
+    [Fact]
+    public async Task Wait_keeps_polling_when_the_matching_window_is_unreadable_and_succeeds_once_it_is_readable()
+    {
+        BackendProxy backend = BackendWith(Node("status", "Text", "Connected"));
+        backend.SnapshotErrors.Enqueue(SemanticContract.CreateException(
+            "SemanticWindowUnreadableException",
+            "No readable window matched the requested scope; some windows could not be read."));
+        ClockProxy clock = SemanticContract.CreateProxy<ClockProxy>("ISemanticClock");
+        object session = SemanticContract.Create("SemanticSession", backend, clock);
+
+        object result = (await SemanticContract.CallAsync(
+            session,
+            "WaitForAsync",
+            Locator("""{ "role":"Text" }"""),
+            Assertion("Name", "Connected"),
+            TimeSpan.FromSeconds(5),
+            TimeSpan.FromSeconds(1),
+            CancellationToken.None))!;
+
+        Assert.Equal("Connected", SemanticContract.StringProperty(result, "Name"));
+        Assert.Equal(2, backend.SnapshotCount);
+        Assert.Equal(1, clock.DelayCount);
+    }
+
+    // T2 (guard): only an unreadable window is "not met yet"; any other operation timeout still fails the wait.
+    [Fact]
+    public async Task Wait_propagates_an_operation_timeout_from_the_backend()
+    {
+        BackendProxy backend = BackendWith(Node("status", "Text", "Connected"));
+        backend.SnapshotErrors.Enqueue(SemanticContract.CreateException(
+            "SemanticOperationTimeoutException",
+            "Could not capture the UI Automation snapshot."));
+        ClockProxy clock = SemanticContract.CreateProxy<ClockProxy>("ISemanticClock");
+        object session = SemanticContract.Create("SemanticSession", backend, clock);
+
+        Exception error = await SemanticContract.CaptureAsync(async () =>
+            await SemanticContract.CallAsync(
+                session,
+                "WaitForAsync",
+                Locator("""{ "role":"Text" }"""),
+                Assertion("Name", "Connected"),
+                TimeSpan.FromSeconds(5),
+                TimeSpan.FromSeconds(1),
+                CancellationToken.None));
+
+        SemanticContract.AssertTyped(error, "SemanticOperationTimeoutException", "TIMEOUT");
+        Assert.Equal(1, backend.SnapshotCount);
+        Assert.Equal(0, clock.DelayCount);
+    }
+
+    // T3
+    [Fact]
+    public void Window_unreadable_exception_is_a_semantic_exception_with_the_TIMEOUT_code()
+    {
+        Exception error = SemanticContract.CreateException(
+            "SemanticWindowUnreadableException",
+            "No readable window matched the requested scope; some windows could not be read.");
+
+        Assert.IsAssignableFrom(SemanticContract.RequireType("SemanticException"), error);
+        SemanticContract.AssertTyped(error, "SemanticWindowUnreadableException", "TIMEOUT");
+    }
+
     private static BackendProxy BackendWith(object child)
     {
         BackendProxy backend = SemanticContract.CreateProxy<BackendProxy>("ISemanticBackend");

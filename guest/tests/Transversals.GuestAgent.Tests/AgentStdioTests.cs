@@ -107,6 +107,7 @@ public sealed class AgentStdioTests
 
         Assert.Equal(0, code);
         Assert.Equal([request], handler.Snapshot());
-        Assert.Equal(Utf8NoBom.GetBytes($"resp:{request}\n"), output.ToArray());
+        // The session ends each response with the platform's line ending (CRLF on Windows); the host strips the CR.
+        Assert.Equal(Utf8NoBom.GetBytes($"resp:{request}{Environment.NewLine}"), output.ToArray());
     }
 }

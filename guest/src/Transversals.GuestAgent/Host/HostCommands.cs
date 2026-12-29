@@ -80,9 +80,17 @@ internal static class HostCommands
         if (timeoutMs is < 1 or > MaxExecTimeoutMs)
             throw new SemanticProtocolException($"exec: 'timeoutMs' must be between 1 and {MaxExecTimeoutMs}.");
 
+        // Capped at what the request has left; a timeout on that shortened limit is the request's TIMEOUT, one on
+        // the command's own timeout is its normal timedOut result.
+        (TimeSpan limit, bool requestBound) =
+            RequestDeadline.Cap(SemanticRequestScope.Current, TimeSpan.FromMilliseconds(timeoutMs));
+        if (limit <= TimeSpan.Zero)
+            throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage) { NotStarted = true };
         ProcessRunResult run = await runner
-            .RunPowerShellAsync(new ProcessRunRequest(script, TimeSpan.FromMilliseconds(timeoutMs), MaxOutputBytes), cancellationToken)
+            .RunPowerShellAsync(new ProcessRunRequest(script, limit, MaxOutputBytes), cancellationToken)
             .ConfigureAwait(false);
+        if (run.TimedOut && requestBound)
+            throw new SemanticRequestDeadlineException(SemanticRequestDeadlineException.DefaultMessage);
         return new ExecResult
         {
             ExitCode = run.ExitCode,
@@ -263,6 +271,9 @@ internal static class HostCommands
 
         if (!messenger.Exists(handle))
             throw new SemanticNotFoundException($"window_input: no window with handle {handle}.");
+        // Windows would silently drop the messages (UIPI); refuse before sending anything.
+        if (messenger.IsElevatedTarget(handle))
+            throw new SemanticElevatedTargetException(SemanticElevatedTargetException.WindowMessage);
         send();
         return new { completed = true };
     }
